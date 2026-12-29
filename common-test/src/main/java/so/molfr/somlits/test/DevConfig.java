@@ -1,0 +1,49 @@
+package so.molfr.somlits.test;
+
+import io.swagger.v3.oas.models.Components;
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.security.SecurityRequirement;
+import io.swagger.v3.oas.models.security.SecurityScheme;
+import java.time.Clock;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.annotation.Order;
+import so.molfr.somlits.platform.StaffIssuer;
+
+/** For hand testing any one service: fake staff sign-in, Swagger UI and ready-made tokens. */
+@TestConfiguration(proxyBeanMethods = false)
+public class DevConfig {
+    @Bean
+    StaffIssuer devStaff(Clock clock) {
+        return DevStaff.issuer(clock);
+    }
+
+    @Bean
+    OpenAPI openApi() {
+        return new OpenAPI()
+                .components(new Components().addSecuritySchemes("token",
+                        new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer")))
+                .addSecurityItem(new SecurityRequirement().addList("token"));
+    }
+
+    @Bean
+    @Order(100) // after a service's own sample data
+    ApplicationRunner banner(Clock clock, @Value("${server.port}") int port,
+                             @Value("${spring.application.name}") String name) {
+        return args -> System.out.println("""
+
+                ================ %s ready ================
+                Swagger UI:  http://localhost:%d/swagger-ui.html  (click Authorize, paste a token)
+
+                ADMIN token (R21):
+                %s
+
+                AUDITOR token (R22):
+                %s
+                ==========================================================
+                """.formatted(name, port, DevStaff.token(DevUsers.ADMIN.subject(), clock.instant(), true),
+                DevStaff.token(DevUsers.AUDITOR.subject(), clock.instant(), true)));
+    }
+}
