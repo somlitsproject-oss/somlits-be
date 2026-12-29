@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="2 Auth service" type="Application" factoryName="Application">
+    <option name="MAIN_CLASS_NAME" value="so.molfr.somlits.auth.AuthDevServer" />
+    <module name="auth-service" />
+    <method v="2"><option name="Make" enabled="true" /></method>
+  </configuration>
+</component>

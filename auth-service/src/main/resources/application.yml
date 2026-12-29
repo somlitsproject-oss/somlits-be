@@ -1,0 +1,33 @@
+# No secret has a default: the service refuses to start without them.
+server:
+  port: 8082
+spring:
+  application:
+    name: somlits-auth
+  datasource:                          # each service has its own database
+    url: ${SOMLITS_DB_URL}
+    username: ${SOMLITS_DB_USER}
+    password: ${SOMLITS_DB_PASSWORD}
+  flyway:
+    user: ${SOMLITS_DB_OWNER}
+    password: ${SOMLITS_DB_OWNER_PASSWORD}
+    locations: classpath:db/migration
+    out-of-order: true
+
+somlits:
+  internal-key: ${SOMLITS_INTERNAL_KEY}  # shared by the services, for /internal calls
+  services:
+    settings: ${SOMLITS_SETTINGS_URL:http://localhost:8083}
+    audit: ${SOMLITS_AUDIT_URL:http://localhost:8084}
+  auth:
+    token-secret: ${SOMLITS_TOKEN_SECRET}
+    pin-pepper: ${SOMLITS_PIN_PEPPER}
+    # forbidden-role-pairs: "R13:R22"
+    # entra:
+    #   issuer: https://login.microsoftonline.com/<tenant>/v2.0
+    #   jwk-set-uri: https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
+    #   audience: <application id>
+
+logging:
+  pattern:
+    correlation: "[%X{correlationId:-}] "
