@@ -1,0 +1,9 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="All services" type="CompoundRunConfigurationType">
+    <toRun name="1 ID service" type="Application" />
+    <toRun name="2 Auth service" type="Application" />
+    <toRun name="3 Settings service" type="Application" />
+    <toRun name="4 Audit service" type="Application" />
+    <method v="2" />
+  </configuration>
+</component>

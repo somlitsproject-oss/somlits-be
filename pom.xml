@@ -24,6 +24,7 @@
     <module>id-service</module>
     <module>auth-service</module>
     <module>settings-service</module>
+    <module>audit-service</module>
   </modules>
 
   <dependencyManagement>

@@ -1,0 +1,180 @@
+package so.molfr.somlits.audit.svc;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import so.molfr.somlits.test.ServiceTest;
+import org.springframework.context.annotation.Import;
+import so.molfr.somlits.test.FakeAccess;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+import so.molfr.somlits.audit.AuditClient;
+import so.molfr.somlits.audit.AuditEvent;
+import so.molfr.somlits.audit.svc.app.ChainService;
+import so.molfr.somlits.common.ApiException;
+import so.molfr.somlits.common.Req;
+import so.molfr.somlits.security.Scope;
+
+@Import(FakeAccess.Config.class)
+class AuditTest extends ServiceTest {
+    @Autowired AuditClient audit;
+    @Autowired ChainService chain;
+    @Autowired TransactionTemplate tx;
+    @Autowired JdbcTemplate app; // connected as somlits_app
+
+    @Autowired FakeAccess users;
+
+    private Staff staff(String role, Scope scope) {
+        return users.add(role, scope, clock.instant());
+    }
+
+
+    @Override
+    protected String tables() {
+        return "audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain, audit.audit_anchor";
+    }
+
+    @BeforeEach
+    void forgetAnchors() throws java.io.IOException {
+        java.nio.file.Files.deleteIfExists(java.nio.file.Path.of("target/audit-anchor.log"));
+    }
+
+    @Test @Req("FR-UR-105")
+    void otherServicesDeliverEntriesWithTheInternalKey() throws Exception {
+        var sent = new java.util.LinkedHashMap<String, Object>();
+        sent.put("entryId", UUID.randomUUID().toString());
+        sent.put("occurredAt", clock.instant().toString());
+        sent.put("action", "ROLE_GRANTED");
+        sent.put("outcome", "SUCCESS");
+        sent.put("actorLabel", "SYSTEM");
+        sent.put("channel", "SYSTEM");
+        sent.put("recordId", "from-auth");
+        sent.put("correlationId", "c-1");
+        assertEquals(401, call("POST", "/internal/audit", null, sent).status());
+        for (int i = 0; i < 2; i++) {
+            assertEquals(204, call("POST", "/internal/audit", null, sent, "X-Internal-Key", "local-only-internal-key-not-for-production").status());
+        }
+        assertEquals(1, entries("from-auth"));
+    }
+
+    private static AuditEvent event(String record) {
+        return AuditEvent.of("TEST").record("THING", record).change("{\"a\":1}", "{\"a\":2}").build();
+    }
+
+    private long entries(String record) {
+        return count("SELECT count(*) FROM audit.audit_entry WHERE record_id = ?", record);
+    }
+
+    /** reset() writes entries of its own; start these tests from an empty trail. */
+    private void clear() {
+        admin.execute("""
+                SET session_replication_role = replica;
+                TRUNCATE audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain;
+                SET session_replication_role = origin;""");
+    }
+
+    @Test @Req({"FR-UR-105", "NFR-13", "NFR-16"})
+    void savedWithTheChangeAndNeverTwice() {
+        assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> {
+            audit.record(event("rolled-back"));
+            audit.recordAlways(event("kept"));
+            throw new IllegalStateException();
+        }));
+        assertEquals(0, entries("rolled-back"));
+        assertEquals(1, entries("kept"));
+        var same = AuditEvent.of("TEST").entryId(UUID.randomUUID()).occurredAt(Instant.parse("2027-01-01T00:00:00Z"))
+                .record("THING", "once").build();
+        audit.record(same);
+        audit.record(same);
+        assertEquals(1, entries("once"));
+        assertThrows(ApiException.class, () -> audit.record(
+                AuditEvent.of("TEST").change(null, "{\"phone\":\"+252610000001\"}").build()));
+    }
+
+    @Test @Req("NFR-13")
+    void theAppCannotChangeTheTrail() {
+        audit.record(event("fixed"));
+        chain.seal();
+        for (String sql : new String[] {"UPDATE audit.audit_entry SET reason = 'x'", "DELETE FROM audit.audit_entry",
+                "TRUNCATE audit.audit_entry", "DELETE FROM audit.audit_chain"}) {
+            assertThrows(DataAccessException.class, () -> app.execute(sql), sql);
+            if (!sql.startsWith("TRUNCATE")) assertThrows(DataAccessException.class, () -> admin.execute(sql), sql);
+        }
+    }
+
+    @Test @Req({"NFR-13", "US-AUD-01"})
+    void chainIsCompleteAndShowsTampering() throws Exception {
+        clear();
+        parallel(100, i -> () -> { audit.record(event("p" + i)); return i; });
+        parallel(2, i -> () -> chain.seal());
+        chain.seal();
+        assertEquals(100, count("SELECT count(*) FROM audit.audit_chain"));
+        assertEquals(100, count("SELECT max(chain_no) FROM audit.audit_chain"));
+        assertEquals(0, count("SELECT count(*) FROM audit.audit_pending"));
+        assertTrue(chain.verify().ok());
+
+        chain.anchor();
+        UUID last = admin.queryForObject("SELECT entry_id FROM audit.audit_chain WHERE chain_no = 100", UUID.class);
+        tamper("DELETE FROM audit.audit_chain WHERE chain_no = 100",
+                "DELETE FROM audit.audit_entry WHERE entry_id = '" + last + "'");
+        assertEquals(100L, chain.verify().brokenAt()); // only the anchor can see a missing end
+
+        tamper("UPDATE audit.audit_entry SET old_value = 'edited' WHERE entry_id = "
+                + "(SELECT entry_id FROM audit.audit_chain WHERE chain_no = 40)");
+        var result = chain.verify();
+        assertFalse(result.ok());
+        assertEquals(40L, result.brokenAt());
+    }
+
+    private void tamper(String... sql) {
+        admin.execute("SET session_replication_role = replica; " + String.join("; ", sql)
+                + "; SET session_replication_role = origin;");
+    }
+
+    @Test @Req("NFR-16")
+    void datesBeyondThePartitionsStillSave() {
+        audit.record(AuditEvent.of("TEST").occurredAt(Instant.parse("2030-05-01T00:00:00Z")).record("THING", "far").build());
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_entry_default"));
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("default partition")));
+        tamper("DELETE FROM audit.audit_entry_default", "DELETE FROM audit.audit_pending");
+    }
+
+    @Test @Req({"FR-UR-105", "FR-DP-10", "NFR-08"})
+    void auditorsSearchAndTheSearchIsRecorded() throws Exception {
+        var auditor = staff("R22", Scope.NATIONAL);
+        clock.fix(null);
+        String day = LocalDate.now(ZoneOffset.UTC).toString();
+        audit.record(AuditEvent.of("VIEW").record("OWNER", "SO-07-0000001-1").device("TABLET", "TAB-0731")
+                .gps(2.04, 45.34).district("0703").build());
+        // Test clocks run ahead, so search by record (any dates).
+        var found = call("GET", "/v1/audit-entries?recordId=SO-07-0000001-1", auditor.token(), null);
+        assertEquals(200, found.status(), found.body().toString());
+        var item = found.body().path("items").get(0);
+        assertEquals("TAB-0731", item.path("deviceId").asText());
+        assertEquals("0703", item.path("districtCode").asText());
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'VIEW' AND record_type = 'AUDIT_TRAIL'"));
+        assertEquals(200, call("GET", "/v1/audit-entries/" + item.path("entryId").asText(), auditor.token(), null).status());
+
+        assertEquals("BAD_RANGE", call("GET", "/v1/audit-entries", auditor.token(), null).code());
+        assertEquals("BAD_RANGE",
+                call("GET", "/v1/audit-entries?from=2027-01-01&to=2027-02-10", auditor.token(), null).code());
+        var page = call("GET", "/v1/audit-entries?from=" + day + "&to=" + LocalDate.now(ZoneOffset.UTC).plusDays(30)
+                + "&limit=2", auditor.token(), null).body();
+        assertEquals(2, page.path("items").size());
+        assertTrue(page.path("nextCursor").isTextual());
+
+        assertEquals(403, call("GET", "/v1/audit-entries?recordId=x", staff(null, null).token(), null).status());
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'ACCESS_DENIED' AND outcome = 'DENIED'"));
+    }
+}
