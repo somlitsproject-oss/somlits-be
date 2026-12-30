@@ -1,0 +1,65 @@
+package so.molfr.somlits.settings.app;
+
+import java.util.Arrays;
+import java.util.List;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import so.molfr.somlits.audit.AuditClient;
+import so.molfr.somlits.audit.AuditEvent;
+import so.molfr.somlits.common.ApiException;
+import so.molfr.somlits.settings.api.CodeListClient;
+
+@Service
+public class CodeListService implements CodeListClient {
+    private static final String SELECT =
+            "SELECT code, label_so, label_en, label_ar, active, revision FROM platform.code_item WHERE list_name = ?";
+
+    private final JdbcClient db;
+    private final AuditClient audit;
+
+    CodeListService(JdbcClient db, AuditClient audit) {
+        this.db = db;
+        this.audit = audit;
+    }
+
+    @Override
+    public List<CodeItem> activeItems(String listName) {
+        return query(SELECT + " AND active ORDER BY code", listName);
+    }
+
+    /** Every item changed after the revision, including deactivated ones, so a tablet can catch up. */
+    public List<CodeItem> changesSince(String listName, long revision) {
+        return query(SELECT + " AND revision > ? ORDER BY revision", listName, revision);
+    }
+
+    @Override
+    public boolean isActive(String listName, String code) {
+        return activeItems(listName).stream().anyMatch(i -> i.code().equals(code));
+    }
+
+    private List<CodeItem> query(String sql, Object... params) {
+        return db.sql(sql).params(params)
+                .query((rs, i) -> new CodeItem(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                        rs.getBoolean(5), rs.getLong(6))).list();
+    }
+
+    @Transactional
+    public void save(String listName, String code, String so, String en, String ar, boolean active, String reason) {
+        if (so == null || so.isBlank() || en == null || en.isBlank()) {
+            throw new ApiException("BAD_VALUE", 422, "A Somali and an English label are required");
+        }
+        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        // Writers queue here so revisions become visible in order and no tablet skips one.
+        db.sql("SELECT pg_advisory_xact_lock(hashtext('platform.code_item'))").query((rs, i) -> 0).single();
+        db.sql("""
+                INSERT INTO platform.code_item (list_name, code, label_so, label_en, label_ar, active, revision)
+                VALUES (?, ?, ?, ?, ?, ?, nextval('platform.code_revision'))
+                ON CONFLICT (list_name, code) DO UPDATE SET label_so = excluded.label_so,
+                  label_en = excluded.label_en, label_ar = excluded.label_ar, active = excluded.active,
+                  revision = excluded.revision""")
+                .params(Arrays.asList(listName, code, so, en, ar, active)).update();
+        audit.record(AuditEvent.of("CODE_ITEM_SAVED").record("CODE_ITEM", listName + ":" + code)
+                .change(null, "{\"active\":" + active + "}").reason(reason).build());
+    }
+}

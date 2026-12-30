@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="3 Settings service" type="Application" factoryName="Application">
+    <option name="MAIN_CLASS_NAME" value="so.molfr.somlits.settings.SettingsDevServer" />
+    <module name="settings-service" />
+    <method v="2"><option name="Make" enabled="true" /></method>
+  </configuration>
+</component>

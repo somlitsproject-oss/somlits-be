@@ -23,6 +23,7 @@
     <module>common-test</module>
     <module>id-service</module>
     <module>auth-service</module>
+    <module>settings-service</module>
   </modules>
 
   <dependencyManagement>
