@@ -12,9 +12,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import so.molfr.somlits.audit.AuditEvent;
 import so.molfr.somlits.audit.AuditSink;
 
@@ -65,8 +65,10 @@ public class AuditOutbox implements AuditSink {
                         .retrieve().toBodilessEntity();
                 db.sql("DELETE FROM outbox.audit_outbox WHERE entry_id = ?").param(w.id()).update();
                 sent++;
-            } catch (HttpClientErrorException e) {
-                log.error("Audit service refused entry {}; it stays in the outbox", w.id(), e);
+            } catch (RestClientResponseException e) {
+                // To the back of the queue, so entries that keep failing cannot hold up the rest.
+                db.sql("UPDATE outbox.audit_outbox SET created_at = now() WHERE entry_id = ?").param(w.id()).update();
+                log.error("Audit service did not take entry {}; it stays in the outbox", w.id(), e);
             } catch (RestClientException e) {
                 log.warn("Audit service unreachable; {} entries wait", waiting.size() - sent);
                 break;

@@ -28,8 +28,11 @@ public class AuditWriter implements AuditSink {
                 || e.actorLabel() == null || e.channel() == null || e.correlationId() == null) {
             throw new ApiException("BAD_ENTRY", 422, "The audit entry is incomplete");
         }
+        // Cleaned before the personal-data check, so a NUL cannot split a phone number to get past it.
+        String oldValue = text(e.oldValue()), newValue = text(e.newValue()), reason = text(e.reason()),
+                recordId = text(e.recordId()), actorLabel = text(e.actorLabel());
         try {
-            PersonalData.refuse(e.oldValue(), e.newValue(), e.reason(), e.recordId(), e.actorLabel());
+            PersonalData.refuse(oldValue, newValue, reason, recordId, actorLabel);
         } catch (IllegalArgumentException refused) {
             throw new ApiException("PERSONAL_DATA", 422, refused.getMessage());
         }
@@ -44,15 +47,21 @@ public class AuditWriter implements AuditSink {
                   record_id, old_value, new_value, reason, correlation_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""")
                 .params(Arrays.asList(e.entryId(), eventNo, Timestamp.from(e.occurredAt()), e.action(), e.outcome().name(),
-                        e.actorId(), e.actorLabel(), e.actorRole(), e.channel(), e.deviceId(), e.ipAddress(),
-                        coordinate(e.latitude()), coordinate(e.longitude()), e.districtCode(), e.recordType(),
-                        e.recordId(), e.oldValue(), e.newValue(), e.reason(), e.correlationId()))
+                        e.actorId(), actorLabel, e.actorRole(), e.channel(), e.deviceId(), e.ipAddress(),
+                        coordinate(e.latitude(), 90), coordinate(e.longitude(), 180), text(e.districtCode()),
+                        text(e.recordType()), recordId, oldValue, newValue, reason, e.correlationId()))
                 .update();
         db.sql("INSERT INTO audit.audit_pending (event_no, entry_id, occurred_at) VALUES (?, ?, ?)")
                 .params(eventNo, e.entryId(), Timestamp.from(e.occurredAt())).update();
     }
 
-    private static BigDecimal coordinate(Double v) {
-        return v == null ? null : BigDecimal.valueOf(v).setScale(6, RoundingMode.HALF_UP);
+    /** PostgreSQL cannot store NUL in text. */
+    private static String text(String v) {
+        return v == null ? null : v.replace("\0", "");
+    }
+
+    /** An impossible position is dropped, not the entry. */
+    private static BigDecimal coordinate(Double v, int max) {
+        return v == null || !(Math.abs(v) <= max) ? null : BigDecimal.valueOf(v).setScale(6, RoundingMode.HALF_UP);
     }
 }

@@ -25,6 +25,7 @@ import so.molfr.somlits.audit.svc.app.ChainService;
 import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.common.Req;
 import so.molfr.somlits.security.Scope;
+import so.molfr.somlits.security.ScopeLevel;
 
 @Import(FakeAccess.Config.class)
 class AuditTest extends ServiceTest {
@@ -66,6 +67,46 @@ class AuditTest extends ServiceTest {
             assertEquals(204, call("POST", "/internal/audit", null, sent, "X-Internal-Key", "local-only-internal-key-not-for-production").status());
         }
         assertEquals(1, entries("from-auth"));
+    }
+
+    @Test @Req("FR-UR-105")
+    void valuesTheTableCannotHoldDoNotLoseTheEntry() throws Exception {
+        // Sent as another service would send it: the builder's checks do not run on what arrives.
+        var sent = new java.util.LinkedHashMap<String, Object>();
+        sent.put("entryId", UUID.randomUUID().toString());
+        sent.put("occurredAt", clock.instant().toString());
+        sent.put("action", "TEST");
+        sent.put("outcome", "SUCCESS");
+        sent.put("actorLabel", "SYSTEM");
+        sent.put("channel", "SYSTEM");
+        sent.put("recordType", "THING");
+        sent.put("recordId", "bad\u0000values");
+        sent.put("reason", "a\u0000b");
+        sent.put("latitude", 91);
+        sent.put("longitude", 999.9999999);
+        sent.put("correlationId", "c-2");
+        assertEquals(204, call("POST", "/internal/audit", null, sent,
+                "X-Internal-Key", "local-only-internal-key-not-for-production").status());
+        assertEquals(1, count("""
+                SELECT count(*) FROM audit.audit_entry
+                WHERE record_id = 'badvalues' AND reason = 'ab' AND latitude IS NULL AND longitude IS NULL"""));
+    }
+
+    @Test @Req("FR-UR-105")
+    void onlyNationalRolesReadTheTrail() throws Exception {
+        audit.record(event("secret"));
+        UUID id = admin.queryForObject("SELECT entry_id FROM audit.audit_entry WHERE record_id = 'secret'", UUID.class);
+        for (String role : new String[] {"R22", "R21", "DPO"}) {
+            for (Scope local : new Scope[] {Scope.district("0703"), Scope.region("07"),
+                    new Scope(ScopeLevel.STATE, "SW")}) {
+                String token = staff(role, local).token();
+                assertEquals(403, call("GET", "/v1/audit-entries?recordId=secret", token, null).status(), role + local);
+                assertEquals(403, call("GET", "/v1/audit-entries/" + id, token, null).status(), role + local);
+            }
+            String national = staff(role, Scope.NATIONAL).token();
+            assertEquals(200, call("GET", "/v1/audit-entries?recordId=secret", national, null).status(), role);
+            assertEquals(200, call("GET", "/v1/audit-entries/" + id, national, null).status(), role);
+        }
     }
 
     private static AuditEvent event(String record) {
