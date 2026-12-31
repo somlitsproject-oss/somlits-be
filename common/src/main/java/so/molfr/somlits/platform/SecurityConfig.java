@@ -69,7 +69,8 @@ class SecurityConfig {
         return jwt -> {
             boolean mfa = !staff || jwt.getClaimAsStringList("amr") != null
                     && jwt.getClaimAsStringList("amr").contains("mfa");
-            Access access = mfa ? client.accessOf(jwt.getClaimAsString("iss"), jwt.getSubject()) : Access.NONE;
+            String session = staff ? null : jwt.getClaimAsString("sid"); // staff sessions belong to Entra ID
+            Access access = mfa ? client.accessOf(jwt.getClaimAsString("iss"), jwt.getSubject(), session) : Access.NONE;
             List<GrantedAuthority> authorities = new ArrayList<>();
             if (access.active()) {
                 authorities.add(new SimpleGrantedAuthority("ACTIVE"));

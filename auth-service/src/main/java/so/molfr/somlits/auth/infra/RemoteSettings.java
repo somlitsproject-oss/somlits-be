@@ -3,6 +3,7 @@ package so.molfr.somlits.auth.infra;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -47,8 +48,7 @@ class RemoteSettings implements SettingsClient, OrgClient {
     @Override
     public <T> T get(Key<T> key, String districtCode) {
         String path = "/internal/settings/" + key.name() + (districtCode == null ? "" : "?district=" + districtCode);
-        String raw = read(path, "value", key.fallback());
-        return key.type().cast(parse(key.type(), raw));
+        return safe(key, read(path, "value", key.fallback()));
     }
 
     @Override
@@ -75,6 +75,40 @@ class RemoteSettings implements SettingsClient, OrgClient {
         }
         cache.put(path, new Cached(value, now));
         return value;
+    }
+
+    /** The lowest and highest value accepted for each sign-in rule, whatever the settings service says. */
+    private static final Map<Key<?>, List<String>> LIMITS = Map.of(
+            Key.PIN_MAX_ATTEMPTS, List.of("1", "5"), // FR-UR-55: locked after 5 wrong tries
+            Key.PIN_LOCK, List.of("PT1M", "P1D"),
+            Key.OTP_LENGTH, List.of("6", "8"),
+            Key.OTP_TTL, List.of("PT1M", "PT15M"),
+            Key.OTP_MAX_ATTEMPTS, List.of("1", "5"),
+            Key.OTP_MAX_SENDS, List.of("1", "10"),
+            Key.ACCESS_TTL, List.of("PT1M", "PT1H"),
+            Key.REFRESH_TTL, List.of("PT1H", "P90D"));
+
+    /** An unreadable value falls back to the built-in one; one outside the limits is pulled back in. */
+    static <T> T safe(Key<T> key, String raw) {
+        Object value;
+        try {
+            value = parse(key.type(), raw);
+        } catch (RuntimeException e) {
+            log.warn("Setting {} is unreadable; using the default", key.name());
+            value = parse(key.type(), key.fallback());
+        }
+        List<String> limit = LIMITS.get(key);
+        if (limit != null) {
+            value = clamp(value, parse(key.type(), limit.get(0)), parse(key.type(), limit.get(1)));
+        }
+        return key.type().cast(value);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <C extends Comparable<C>> Object clamp(Object value, Object low, Object high) {
+        C v = (C) value;
+        if (v.compareTo((C) low) < 0) return low;
+        return v.compareTo((C) high) > 0 ? high : v;
     }
 
     private static Object parse(Class<?> type, String raw) {

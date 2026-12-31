@@ -54,7 +54,9 @@ class UserController {
             throw new ApiException("BAD_VALUE", 422, "Give the area of the role");
         }
         Scope scope = new Scope(body.scopeLevel(), code);
+        Accounts.requireArea(scope);
         requireCovers(scope);
+        requireNationalForAdminRole(body.roleCode());
         return Map.of("assignmentId", accounts.grantRole(id, body.roleCode(), scope, body.validTo(),
                 Caller.access().accountId()));
     }
@@ -66,17 +68,36 @@ class UserController {
         var assignment = accounts.assignment(assignmentId);
         if (!assignment.accountId().equals(id)) throw new ApiException("NOT_FOUND", 404, "No such role assignment");
         requireCovers(assignment.scope());
+        requireNationalForAdminRole(assignment.roleCode());
         accounts.revokeRole(assignmentId, Caller.access().accountId());
     }
 
     @PostMapping("/users/{id}/suspend")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void suspend(@PathVariable UUID id, @RequestBody SuspendRequest body) {
+        requireAdminOver(id);
+        accounts.suspend(id, body.reason(), Caller.access().accountId());
+    }
+
+    @PostMapping("/users/{id}/unsuspend")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void unsuspend(@PathVariable UUID id, @RequestBody SuspendRequest body) {
+        requireAdminOver(id);
+        accounts.unsuspend(id, body.reason(), Caller.access().accountId());
+    }
+
+    /** An account with no role has no area, so only a national administrator may act on it. */
+    private void requireAdminOver(UUID account) {
         if (Caller.access().grants().stream().noneMatch(g -> g.roleCode().equals("R21"))) {
             throw new AccessDeniedException("Only R21 may suspend");
         }
-        accounts.scopesOf(id).forEach(scope -> Caller.require("R21", scope, org::stateOfRegion));
-        accounts.suspend(id, body.reason(), Caller.access().accountId());
+        var scopes = accounts.scopesOf(account);
+        if (scopes.isEmpty()) Caller.require("R21", Scope.NATIONAL, org::stateOfRegion);
+        scopes.forEach(scope -> Caller.require("R21", scope, org::stateOfRegion));
+    }
+
+    private void requireNationalForAdminRole(String roleCode) {
+        if ("R21".equals(roleCode)) Caller.require("R21", Scope.NATIONAL, org::stateOfRegion);
     }
 
     private void requireGranter() {

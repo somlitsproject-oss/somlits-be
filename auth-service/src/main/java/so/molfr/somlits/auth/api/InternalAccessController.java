@@ -13,7 +13,8 @@ class InternalAccessController {
     InternalAccessController(AccessClient accounts) { this.accounts = accounts; }
 
     @GetMapping("/internal/access")
-    Access access(@RequestParam String issuer, @RequestParam String subject) {
-        return accounts.accessOf(issuer, subject);
+    Access access(@RequestParam String issuer, @RequestParam String subject,
+                  @RequestParam(required = false) String sid) {
+        return accounts.accessOf(issuer, subject, sid);
     }
 }

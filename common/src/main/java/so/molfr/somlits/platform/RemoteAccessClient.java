@@ -36,13 +36,21 @@ public class RemoteAccessClient implements AccessClient {
 
     @Override
     public Access accessOf(String issuer, String subject) {
+        return accessOf(issuer, subject, null);
+    }
+
+    @Override
+    public Access accessOf(String issuer, String subject, String sessionId) {
         Instant now = clock.instant();
-        String id = issuer + "|" + subject;
+        String id = issuer + "|" + subject + "|" + sessionId;
         Cached c = cache.get(id);
         if (c != null && !now.isBefore(c.loaded()) && now.isBefore(c.loaded().plus(CACHE))) return c.access();
         try {
-            Access access = auth.get().uri("/internal/access?issuer={i}&subject={s}", issuer, subject)
+            Access access = (sessionId == null
+                    ? auth.get().uri("/internal/access?issuer={i}&subject={s}", issuer, subject)
+                    : auth.get().uri("/internal/access?issuer={i}&subject={s}&sid={d}", issuer, subject, sessionId))
                     .retrieve().body(Access.class);
+            if (cache.size() > 10_000) cache.clear(); // one entry per session, so it must not grow for ever
             if (access.accountId() != null) cache.put(id, new Cached(access, now));
             return access;
         } catch (RestClientException e) {

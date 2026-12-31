@@ -34,6 +34,15 @@ import so.molfr.somlits.security.ScopeLevel;
 public class Accounts implements AccountClient, AccessClient {
     private static final Duration CACHE = Duration.ofSeconds(60);
 
+    /** Roles the BRS puts on the Farmers Portal, which signs in with phone and PIN. All others are for staff. */
+    private static final Set<String> PIN_ROLES = Set.of("R01", "R01A", "R07");
+
+    /** The role codes the BRS defines. */
+    private static final Set<String> ROLES = Set.of(("R01 R01A R02 R02A R03 R03A R04 R05 R05A R06 R07 R08 R08A R09 "
+            + "R10 R10A R11 R11A R12 R13 R14 R15 R16 R17 R18 R19 R20 R21 R22 R23 R24 R25 R25A R26 R27 R27A R28 "
+            + "R28A R29 R31 R32 DPO").split(" "));
+    private static final int MAX_REASON = 500;
+
     public record Assignment(UUID assignmentId, UUID accountId, String roleCode, Scope scope) {}
 
     private record Dated(Grant grant, Instant validTo) {}
@@ -92,14 +101,21 @@ public class Accounts implements AccountClient, AccessClient {
     @Override
     @Transactional
     public UUID grantRole(UUID accountId, String roleCode, Scope scope, Instant validTo, UUID grantedBy) {
-        if (roleCode == null || !roleCode.matches("R\\d{2}|DPO")) {
+        if (roleCode == null || !ROLES.contains(roleCode)) {
             throw new ApiException("BAD_VALUE", 422, "Unknown role code");
+        }
+        requireArea(scope);
+        if (validTo != null && !validTo.isAfter(clock.instant())) {
+            throw new ApiException("BAD_VALUE", 422, "The end date is already past");
         }
         if (accountId.equals(grantedBy)) throw new ApiException("SELF_GRANT", 422, "Nobody gives a role to themselves");
         // Two parallel grants to one account queue here, so they cannot both pass the pair check.
-        db.sql("SELECT account_id FROM auth.auth_account WHERE account_id = ? FOR UPDATE").param(accountId)
-                .query(UUID.class).optional()
+        String kind = db.sql("SELECT kind FROM auth.auth_account WHERE account_id = ? FOR UPDATE").param(accountId)
+                .query(String.class).optional()
                 .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such account"));
+        if (!AccountKind.STAFF.name().equals(kind) && !PIN_ROLES.contains(roleCode)) {
+            throw new ApiException("ROLE_NOT_ALLOWED", 422, roleCode + " is for staff accounts only");
+        }
         for (String held : activeRoles(accountId)) {
             if (forbiddenPairs.contains(held + ":" + roleCode) || forbiddenPairs.contains(roleCode + ":" + held)) {
                 throw new ApiException("ROLE_CONFLICT", 422, held + " and " + roleCode + " break separation of duties");
@@ -140,8 +156,12 @@ public class Accounts implements AccountClient, AccessClient {
     @Transactional
     public void revokeRole(UUID assignmentId, UUID revokedBy) {
         Assignment a = assignment(assignmentId);
-        db.sql("UPDATE auth.role_assignment SET revoked_at = ?, revoked_by = ? WHERE assignment_id = ?")
-                .params(Arrays.asList(Timestamp.from(clock.instant()), revokedBy, assignmentId)).update();
+        if (db.sql("""
+                UPDATE auth.role_assignment SET revoked_at = ?, revoked_by = ?
+                WHERE assignment_id = ? AND revoked_at IS NULL""")
+                .params(Arrays.asList(Timestamp.from(clock.instant()), revokedBy, assignmentId)).update() == 0) {
+            throw new ApiException("NOT_FOUND", 404, "No such role assignment");
+        }
         audit.record(AuditEvent.of("ROLE_REVOKED").record("ACCOUNT", a.accountId())
                 .change("{\"role\":\"" + a.roleCode() + "\"}", null).build());
         forget();
@@ -150,7 +170,7 @@ public class Accounts implements AccountClient, AccessClient {
     @Override
     @Transactional
     public void suspend(UUID accountId, String reason, UUID by) {
-        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        requireReason(reason);
         if (db.sql("UPDATE auth.auth_account SET status = 'SUSPENDED' WHERE account_id = ?")
                 .param(accountId).update() == 0) {
             throw new ApiException("NOT_FOUND", 404, "No such account");
@@ -159,6 +179,36 @@ public class Accounts implements AccountClient, AccessClient {
                 .params(Timestamp.from(clock.instant()), accountId).update();
         audit.record(AuditEvent.of("ACCOUNT_SUSPENDED").record("ACCOUNT", accountId).reason(reason).build());
         forget();
+    }
+
+    @Transactional
+    public void unsuspend(UUID accountId, String reason, UUID by) {
+        requireReason(reason);
+        if (db.sql("UPDATE auth.auth_account SET status = 'ACTIVE' WHERE account_id = ?")
+                .param(accountId).update() == 0) {
+            throw new ApiException("NOT_FOUND", 404, "No such account");
+        }
+        audit.record(AuditEvent.of("ACCOUNT_UNSUSPENDED").record("ACCOUNT", accountId).reason(reason).build());
+        forget();
+    }
+
+    private static void requireReason(String reason) {
+        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        if (reason.length() > MAX_REASON) {
+            throw new ApiException("BAD_VALUE", 422, "Keep the reason within " + MAX_REASON + " characters");
+        }
+    }
+
+    /** Region codes are 2 digits and district codes 4. The other code lists are not agreed yet. */
+    public static void requireArea(Scope scope) {
+        String form = switch (scope.level()) {
+            case NATIONAL -> "ALL";
+            case STATE -> "[A-Z]{2,5}";
+            case REGION -> "\\d{2}";
+            case DISTRICT -> "\\d{4}";
+            default -> "[A-Za-z0-9-]{1,40}";
+        };
+        if (!scope.code().matches(form)) throw new ApiException("BAD_VALUE", 422, "Unknown area code");
     }
 
     /** This copy of the app forgets at once; another copy catches up within 60 seconds. */
@@ -172,8 +222,25 @@ public class Accounts implements AccountClient, AccessClient {
     }
 
     public List<Scope> scopesOf(UUID accountId) {
-        return load(Tokens.ISSUER, accountId.toString(), clock.instant()).grants().stream()
-                .map(d -> d.grant().scope()).toList();
+        db.sql("SELECT account_id FROM auth.auth_account WHERE account_id = ?").param(accountId)
+                .query(UUID.class).optional()
+                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such account"));
+        return db.sql("""
+                SELECT scope_level, scope_code FROM auth.role_assignment
+                WHERE account_id = ? AND revoked_at IS NULL""").param(accountId)
+                .query((rs, i) -> new Scope(ScopeLevel.valueOf(rs.getString(1)), rs.getString(2)))
+                .list();
+    }
+
+    /** As below, but an owner's token also stops working once its session has been ended. */
+    @Override
+    public Access accessOf(String issuer, String subject, String sessionId) {
+        if (sessionId != null && Tokens.ISSUER.equals(issuer) && db.sql("""
+                SELECT count(*) FROM auth.refresh_token WHERE session_id = ?::uuid AND revoked_at IS NULL""")
+                .param(sessionId).query(Long.class).single() == 0) {
+            return Access.NONE;
+        }
+        return accessOf(issuer, subject);
     }
 
     @Override
@@ -194,7 +261,8 @@ public class Accounts implements AccountClient, AccessClient {
     private Cached load(String issuer, String subject, Instant now) {
         boolean own = Tokens.ISSUER.equals(issuer);
         var sql = "SELECT account_id, status FROM auth.auth_account WHERE "
-                + (own ? "account_id = ?::uuid" : "external_issuer = ? AND external_subject = ?");
+                // Our own tokens come from phone and PIN, so they never speak for a staff account (no MFA).
+                + (own ? "account_id = ?::uuid AND kind <> 'STAFF'" : "external_issuer = ? AND external_subject = ?");
         record Found(UUID id, String status) {}
         Found f = db.sql(sql).params(own ? new Object[] {subject} : new Object[] {issuer, subject})
                 .query((rs, i) -> new Found(rs.getObject(1, UUID.class), rs.getString(2)))
