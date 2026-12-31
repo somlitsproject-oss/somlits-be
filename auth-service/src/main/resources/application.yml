@@ -20,7 +20,8 @@ somlits:
     settings: ${SOMLITS_SETTINGS_URL:http://localhost:8083}
     audit: ${SOMLITS_AUDIT_URL:http://localhost:8084}
   auth:
-    token-secret: ${SOMLITS_TOKEN_SECRET}
+    token-public-key: ${SOMLITS_TOKEN_PUBLIC_KEY}     # base64 RSA pair; only auth holds the private key
+    token-private-key: ${SOMLITS_TOKEN_PRIVATE_KEY}
     pin-pepper: ${SOMLITS_PIN_PEPPER}
     # forbidden-role-pairs: "R13:R22"
     # entra:

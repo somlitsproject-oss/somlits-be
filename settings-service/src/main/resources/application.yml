@@ -20,7 +20,7 @@ somlits:
     auth: ${SOMLITS_AUTH_URL:http://localhost:8082}
     audit: ${SOMLITS_AUDIT_URL:http://localhost:8084}
   auth:
-    token-secret: ${SOMLITS_TOKEN_SECRET}
+    token-public-key: ${SOMLITS_TOKEN_PUBLIC_KEY}
     # entra:
     #   issuer: https://login.microsoftonline.com/<tenant>/v2.0
     #   jwk-set-uri: https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys

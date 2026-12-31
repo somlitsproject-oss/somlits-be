@@ -1,15 +1,17 @@
 package so.molfr.somlits.platform;
 
-import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
-import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtClaimNames;
 import org.springframework.security.oauth2.jwt.JwtClaimValidator;
@@ -24,21 +26,24 @@ public class OwnTokens {
     public static final String ISSUER = "somlits";
     public static final String AUDIENCE = "somlits";
 
-    // shortcut: every service holds the same secret. Before production, auth should sign with a
-    // private key and the others check with its public key.
-    private final SecretKey key;
+    // Only the auth service has the private key; every other service can check a token but not make one.
+    private final RSAPublicKey key;
     private final Clock clock;
 
-    OwnTokens(@Value("${somlits.auth.token-secret}") String secret, Clock clock) {
-        if (secret.length() < 32) throw new IllegalStateException("somlits.auth.token-secret needs 32 characters");
-        this.key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+    OwnTokens(@Value("${somlits.auth.token-public-key}") String base64Key, Clock clock) {
+        try {
+            this.key = (RSAPublicKey) KeyFactory.getInstance("RSA")
+                    .generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(base64Key)));
+        } catch (GeneralSecurityException | IllegalArgumentException e) {
+            throw new IllegalStateException("somlits.auth.token-public-key must be a base64 RSA public key", e);
+        }
         this.clock = clock;
     }
 
-    public SecretKey key() { return key; }
+    public RSAPublicKey key() { return key; }
 
     public JwtDecoder decoder() {
-        var decoder = NimbusJwtDecoder.withSecretKey(key).macAlgorithm(MacAlgorithm.HS256).build();
+        var decoder = NimbusJwtDecoder.withPublicKey(key).signatureAlgorithm(SignatureAlgorithm.RS256).build();
         decoder.setJwtValidator(validator(ISSUER, AUDIENCE, clock));
         return decoder;
     }
