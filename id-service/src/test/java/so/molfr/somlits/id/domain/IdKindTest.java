@@ -16,6 +16,14 @@ class IdKindTest {
         assertEquals(9, CheckDigit.of("070045128"));
     }
 
+    @Test @Req("FR-UR-16")
+    void staffNumbersMatchTheBrsExample() {
+        IdKind staff = IdKind.valueOf("STAFF");
+        assertEquals("STF-000210", staff.format(IdScope.none(), 2027, 210));
+        assertTrue(staff.isValid("STF-000210"));
+        assertFalse(staff.isValid("STF-210"));
+    }
+
     @Test @Req({"FR-UR-12", "FR-UR-19"})
     void checksNumbers() {
         assertTrue(IdKind.OWNER.isValid("SO-07-0045128-9"));

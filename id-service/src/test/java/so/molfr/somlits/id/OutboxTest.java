@@ -21,6 +21,7 @@ import so.molfr.somlits.test.ServiceTest;
 @Import(FakeAccess.Config.class)
 class OutboxTest extends ServiceTest {
     private static volatile int answer = 503;
+    private static volatile int poisonAnswer = 204;
     private static final HttpServer AUDIT = start();
 
     @Autowired AuditClient audit;
@@ -30,8 +31,8 @@ class OutboxTest extends ServiceTest {
         try {
             var server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
             server.createContext("/internal/audit", exchange -> {
-                exchange.getRequestBody().readAllBytes();
-                exchange.sendResponseHeaders(answer, -1);
+                boolean poison = new String(exchange.getRequestBody().readAllBytes()).contains("POISON");
+                exchange.sendResponseHeaders(poison ? poisonAnswer : answer, -1);
                 exchange.close();
             });
             server.start();
@@ -60,5 +61,18 @@ class OutboxTest extends ServiceTest {
         answer = 204;
         assertEquals(1, outbox.relay());
         assertEquals(0, count("SELECT count(*) FROM outbox.audit_outbox"));
+    }
+
+    @Test @Req({"FR-UR-105", "NFR-16"})
+    void entriesTheAuditServiceCannotTakeDoNotBlockLaterOnes() {
+        answer = 204;
+        for (int status : new int[] {500, 400}) {
+            poisonAnswer = status;
+            admin.execute("DELETE FROM outbox.audit_outbox");
+            for (int i = 0; i < 100; i++) audit.record(AuditEvent.of("POISON").record("THING", i).build());
+            audit.record(AuditEvent.of("TEST").record("THING", "good").build());
+            assertEquals(1, outbox.relay() + outbox.relay(), "status " + status);
+            assertEquals(100, count("SELECT count(*) FROM outbox.audit_outbox"), "refused entries are kept");
+        }
     }
 }

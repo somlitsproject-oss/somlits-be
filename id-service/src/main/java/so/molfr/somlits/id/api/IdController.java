@@ -3,25 +3,21 @@ package so.molfr.somlits.id.api;
 import java.util.Arrays;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
-import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.id.app.IssueId;
 import so.molfr.somlits.id.domain.IdKind;
 import so.molfr.somlits.id.domain.IdScope;
-import so.molfr.somlits.security.Caller;
 
-/** Internal API. Never publish it on the public gateway. */
+/** Only other services issue numbers: /internal needs the internal key, so no user token can. */
 @RestController
-@RequestMapping("/v1/ids")
 class IdController {
-    record IssueRequest(String kind, String region, String district, String country) {}
+    record IssueRequest(String kind, String region, String district, String country, String issuedBy) {}
     record IdResponse(String kind, String value) {}
     record Validity(String kind, String value, boolean valid) {}
 
@@ -29,20 +25,21 @@ class IdController {
 
     IdController(IssueId issueId) { this.issueId = issueId; }
 
-    @PostMapping
+    @PostMapping("/internal/ids")
     ResponseEntity<IdResponse> issue(@RequestHeader(value = "Idempotency-Key", required = false) String key,
                                      @RequestBody IssueRequest body) {
-        var access = Caller.access();
-        // Owners and keepers have no role; only staff may use up numbers.
-        if (access.grants().isEmpty()) throw new AccessDeniedException("Only staff may issue numbers");
+        String by = body.issuedBy();
+        if (by == null || by.isBlank() || by.length() > 200) {
+            throw new ApiException("MISSING_ACTOR", 400, "issuedBy must say who the number is for, 1 to 200 characters");
+        }
         IdKind kind = kind(body.kind());
         var result = issueId.issueResult(kind, new IdScope(body.region(), body.district(), body.country()),
-                key, access.accountId().toString());
+                key, by);
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .body(new IdResponse(kind.name(), result.value()));
     }
 
-    @GetMapping("/validate")
+    @GetMapping("/v1/ids/validate")
     Validity validate(@RequestParam String kind, @RequestParam String value) {
         IdKind k = kind(kind);
         return new Validity(k.name(), value, k.isValid(value));

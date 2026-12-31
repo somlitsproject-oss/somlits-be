@@ -10,6 +10,7 @@ public enum IdKind {
     PIN("(\\d{4})(\\d{5})(\\d)", 5, Counter.DISTRICT),
     BUSINESS("SOB-\\d{9}", 9, Counter.ALL),
     LICENCE("TRD-\\d{2}-\\d{5}", 5, Counter.REGION),
+    STAFF("STF-\\d{6}", 6, Counter.ALL),
     TABLET("TAB-\\d{4}", 4, Counter.ALL),
     IMPORT_AUTHORITY("IA-\\d{4}-[A-Z]{2}", 4, Counter.ALL),
     HELPDESK("HDA-\\d{4}", 4, Counter.ALL),
@@ -56,6 +57,7 @@ public enum IdKind {
             case PIN -> { String d = s.region() + s.district() + n; yield d + CheckDigit.of(d); }
             case BUSINESS -> "SOB-" + n;
             case LICENCE -> "TRD-" + s.region() + "-" + n;
+            case STAFF -> "STF-" + n;
             case TABLET -> "TAB-" + n;
             case IMPORT_AUTHORITY -> "IA-" + n + "-" + s.country();
             case HELPDESK -> "HDA-" + n;

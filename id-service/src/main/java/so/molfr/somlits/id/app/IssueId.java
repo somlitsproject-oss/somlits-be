@@ -64,7 +64,7 @@ public class IssueId implements IdClient {
             return replay(store.findByKey(requestKey).orElseThrow(), kind, requestScope);
         }
         if (seq > kind.max() * 9 / 10) log.warn("Counter {} {} is over 90% used", kind, counterScope);
-        log.info("Issued {} {} {}", kind, counterScope, issued.value());
+        log.info("Issued a {} number from counter {}", kind, counterScope);
         return new Result(issued.value(), true);
     }
 

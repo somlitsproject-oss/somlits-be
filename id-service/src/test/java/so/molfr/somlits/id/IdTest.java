@@ -1,13 +1,20 @@
 package so.molfr.somlits.id;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.dao.DataAccessException;
 import so.molfr.somlits.test.ServiceTest;
 import so.molfr.somlits.security.Scope;
 import org.springframework.context.annotation.Import;
@@ -20,6 +27,7 @@ import so.molfr.somlits.id.domain.IdKind;
 import so.molfr.somlits.id.domain.IdScope;
 
 @Import(FakeAccess.Config.class)
+@ExtendWith(OutputCaptureExtension.class)
 class IdTest extends ServiceTest {
     @Autowired
     IdClient ids;
@@ -28,54 +36,91 @@ class IdTest extends ServiceTest {
     @Autowired
     FakeAccess users;
 
-    private Staff staff(String role, Scope scope) {
-        return users.add(role, scope, clock.instant());
-    }
-
-    private Staff admin() {
-        return staff("R21", Scope.NATIONAL);
-    }
+    private static final String KEY = "local-only-internal-key-not-for-production";
 
     @Override
     protected String tables() {
         return "identity.id_sequence, identity.id_issued";
     }
 
-    private Reply issue(String token, String key, Object body) throws Exception {
-        return call("POST", "/v1/ids", token, body, "Idempotency-Key", key);
+    /** A call from another SOMLITS service, on behalf of a user. */
+    private Reply issue(String requestKey, Map<String, String> body) throws Exception {
+        var withActor = new HashMap<>(body);
+        withActor.putIfAbsent("issuedBy", "test-user");
+        return call("POST", "/internal/ids", null, withActor, "X-Internal-Key", KEY, "Idempotency-Key", requestKey);
     }
 
     @Test
     @Req({"FR-UR-11", "FR-UR-18", "US-INT-01"})
     void issuesAndReplays() throws Exception {
-        String t = admin().token();
         var owner = Map.of("kind", "OWNER", "region", "07");
-        Reply first = issue(t, "k1", owner);
+        Reply first = issue("k1", owner);
         assertEquals(201, first.status());
         assertEquals("SO-07-0000001-1", first.body().path("value").asText());
-        Reply again = issue(t, "k1", owner);
+        Reply again = issue("k1", owner);
         assertEquals(200, again.status());
         assertEquals(first.body(), again.body());
-        assertEquals("SO-07-0000002-9", issue(t, "k2", owner).body().path("value").asText());
-        assertEquals("KEY_REUSED", issue(t, "k1", Map.of("kind", "OWNER", "region", "22")).code());
+        assertEquals("SO-07-0000002-9", issue("k2", owner).body().path("value").asText());
+        assertEquals("KEY_REUSED", issue("k1", Map.of("kind", "OWNER", "region", "22")).code());
         assertEquals("0703000018",
-                issue(t, "k3", Map.of("kind", "PIN", "region", "07", "district", "03")).body().path("value").asText());
+                issue("k3", Map.of("kind", "PIN", "region", "07", "district", "03")).body().path("value").asText());
     }
 
     @Test
     @Req({"FR-UR-18", "ID-P1"})
     void refusesBadRequests() throws Exception {
-        String t = admin().token();
-        assertEquals("NOT_ISSUABLE", issue(t, "a", Map.of("kind", "ANIMAL")).code());
-        assertEquals("BAD_SCOPE", issue(t, "b", Map.of("kind", "OWNER")).code());
-        assertEquals("BAD_SCOPE", issue(t, "c", Map.of("kind", "OWNER", "region", "7")).code());
-        assertEquals("UNKNOWN_KIND", issue(t, "d", Map.of("kind", "NOPE")).code());
-        assertEquals("MISSING_KEY", call("POST", "/v1/ids", t, Map.of("kind", "TABLET")).code());
-        assertEquals(401, issue(null, "e", Map.of("kind", "TABLET")).status());
-        assertEquals(403, issue(staff(null, null).token(), "f", Map.of("kind", "TABLET")).status());
+        assertEquals("NOT_ISSUABLE", issue("a", Map.of("kind", "ANIMAL")).code());
+        assertEquals("BAD_SCOPE", issue("b", Map.of("kind", "OWNER")).code());
+        assertEquals("BAD_SCOPE", issue("c", Map.of("kind", "OWNER", "region", "7")).code());
+        assertEquals("UNKNOWN_KIND", issue("d", Map.of("kind", "NOPE")).code());
+        assertEquals("MISSING_KEY", call("POST", "/internal/ids", null, Map.of("kind", "TABLET", "issuedBy", "x"), "X-Internal-Key", KEY).code());
+        assertEquals("MISSING_ACTOR", issue("e", Map.of("kind", "TABLET", "issuedBy", " ")).code());
         admin.update("INSERT INTO identity.id_sequence VALUES ('TABLET', 'ALL', 9999)");
-        assertEquals("SEQUENCE_FULL", issue(t, "g", Map.of("kind", "TABLET")).code());
+        assertEquals("SEQUENCE_FULL", issue("g", Map.of("kind", "TABLET")).code());
         assertEquals(9999, count("SELECT last_value FROM identity.id_sequence WHERE id_type = 'TABLET'"));
+    }
+
+    @Test
+    @Req({"FR-UR-18", "BR-ADM-01"})
+    void onlyOtherServicesMayIssue() throws Exception {
+        String admin = users.add("R21", Scope.NATIONAL, clock.instant()).token();
+        var tablet = Map.of("kind", "TABLET", "issuedBy", "x");
+        assertEquals(401, call("POST", "/internal/ids", null, tablet, "Idempotency-Key", "p1").status());
+        assertEquals(401, call("POST", "/internal/ids", admin, tablet, "Idempotency-Key", "p2").status());
+        assertEquals(401, call("POST", "/internal/ids", null, tablet, "X-Internal-Key", "wrong",
+                "Idempotency-Key", "p3").status());
+        assertEquals(404, call("POST", "/v1/ids", admin, tablet, "Idempotency-Key", "p4").status());
+        assertEquals(0, count("SELECT count(*) FROM identity.id_issued"));
+    }
+
+    @Test
+    @Req({"FR-UR-12", "US-INT-01"})
+    void signedInUsersCanCheckANumber() throws Exception {
+        String t = users.add("R21", Scope.NATIONAL, clock.instant()).token();
+        String url = "/v1/ids/validate?kind=OWNER&value=";
+        assertEquals(true, call("GET", url + "SO-07-0045128-9", t, null).body().path("valid").asBoolean());
+        assertEquals(false, call("GET", url + "SO-07-0045218-9", t, null).body().path("valid").asBoolean());
+        assertEquals("UNKNOWN_KIND", call("GET", "/v1/ids/validate?kind=NOPE&value=1", t, null).code());
+        assertEquals(401, call("GET", url + "SO-07-0045128-9", null, null).status());
+    }
+
+    @Test
+    @Req("FR-UR-18")
+    void anIssuedNumberCannotBeEditedOrDeleted() throws Exception {
+        issue("keep", Map.of("kind", "TABLET"));
+        for (String sql : List.of("UPDATE identity.id_issued SET id_value = 'TAB-9999'",
+                "DELETE FROM identity.id_issued", "TRUNCATE identity.id_issued")) {
+            assertThrows(DataAccessException.class, () -> admin.execute(sql), sql);
+        }
+        assertEquals(1, count("SELECT count(*) FROM identity.id_issued WHERE id_value = 'TAB-0001'"));
+    }
+
+    @Test
+    @Req("NFR-16")
+    void issuedNumbersStayOutOfTheLogs(CapturedOutput output) throws Exception {
+        String value = issue("quiet", Map.of("kind", "OWNER", "region", "07")).body().path("value").asText();
+        assertEquals("SO-07-0000001-1", value);
+        assertFalse(output.getAll().contains(value), "the number was logged");
     }
 
     @Test
