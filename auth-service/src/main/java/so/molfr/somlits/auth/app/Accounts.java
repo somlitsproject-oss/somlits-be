@@ -44,6 +44,7 @@ public class Accounts implements AccountClient, AccessClient {
     private static final int MAX_REASON = 500;
 
     public record Assignment(UUID assignmentId, UUID accountId, String roleCode, Scope scope) {}
+    public record Found(UUID accountId, boolean created) {}
 
     private record Dated(Grant grant, Instant validTo) {}
     private record Cached(UUID accountId, boolean active, List<Dated> grants, Instant loaded) {}
@@ -67,17 +68,41 @@ public class Accounts implements AccountClient, AccessClient {
     public UUID createPinAccount(UUID personRef, String phone, AccountKind kind) {
         if (kind == AccountKind.STAFF) throw new IllegalArgumentException("Staff sign in through Entra ID");
         UUID id = UUID.randomUUID();
+        String number = SignIn.phone(phone);
+        lockPhone(number);
+        if (staffPhoneTaken(number)) throw new ApiException("PHONE_IN_USE", 422, "This phone already has an account");
         try {
             db.sql("""
                     INSERT INTO auth.auth_account (account_id, kind, phone, person_ref, status, created_at)
                     VALUES (?, ?, ?, ?, 'ACTIVE', ?)""")
-                    .params(Arrays.asList(id, kind.name(), SignIn.phone(phone), personRef, Timestamp.from(clock.instant())))
+                    .params(Arrays.asList(id, kind.name(), number, personRef, Timestamp.from(clock.instant())))
                     .update();
         } catch (DuplicateKeyException e) {
             throw new ApiException("ACCOUNT_EXISTS", 422, "This phone already has an account");
         }
         audit.record(AuditEvent.of("ACCOUNT_CREATED").record("ACCOUNT", id).build());
         return id;
+    }
+
+    /** Owner and staff phones sit in two tables, so whoever uses a number first holds this lock until commit. */
+    void lockPhone(String phone) {
+        db.sql("SELECT pg_advisory_xact_lock(hashtext(?))").param(phone).query((rs, i) -> 0).single();
+    }
+
+    private boolean staffPhoneTaken(String phone) {
+        return db.sql("SELECT count(*) FROM auth.staff_profile WHERE phone = ?").param(phone)
+                .query(Long.class).single() > 0;
+    }
+
+    /** Safe to repeat: the same person, phone and kind give back the account made before. */
+    @Transactional
+    public Found findOrCreatePinAccount(UUID personRef, String phone, AccountKind kind) {
+        String number = SignIn.phone(phone);
+        lockPhone(number);
+        var existing = db.sql("SELECT account_id FROM auth.auth_account WHERE phone = ? AND person_ref = ? AND kind = ?")
+                .params(number, personRef, kind.name()).query(UUID.class).optional();
+        return existing.map(id -> new Found(id, false))
+                .orElseGet(() -> new Found(createPinAccount(personRef, number, kind), true));
     }
 
     @Override
@@ -101,6 +126,14 @@ public class Accounts implements AccountClient, AccessClient {
     @Override
     @Transactional
     public UUID grantRole(UUID accountId, String roleCode, Scope scope, Instant validTo, UUID grantedBy) {
+        return grantRole(accountId, roleCode, scope, validTo, false, grantedBy);
+    }
+
+    /** An acting role is temporary cover, so it must say when it ends (FR-UR-95). */
+    @Transactional
+    public UUID grantRole(UUID accountId, String roleCode, Scope scope, Instant validTo, boolean acting,
+                          UUID grantedBy) {
+        if (acting && validTo == null) throw new ApiException("BAD_VALUE", 422, "An acting role needs an end date");
         if (roleCode == null || !ROLES.contains(roleCode)) {
             throw new ApiException("BAD_VALUE", 422, "Unknown role code");
         }
@@ -125,10 +158,10 @@ public class Accounts implements AccountClient, AccessClient {
         Instant now = clock.instant();
         db.sql("""
                 INSERT INTO auth.role_assignment
-                (assignment_id, account_id, role_code, scope_level, scope_code, valid_from, valid_to, granted_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""")
+                (assignment_id, account_id, role_code, scope_level, scope_code, valid_from, valid_to, granted_by, acting)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""")
                 .params(Arrays.asList(id, accountId, roleCode, scope.level().name(), scope.code(), Timestamp.from(now),
-                        validTo == null ? null : Timestamp.from(validTo), grantedBy))
+                        validTo == null ? null : Timestamp.from(validTo), grantedBy, acting))
                 .update();
         audit.record(AuditEvent.of("ROLE_GRANTED").record("ACCOUNT", accountId)
                 .change(null, "{\"role\":\"" + roleCode + "\",\"level\":\"" + scope.level() + "\"}").build());
@@ -263,9 +296,9 @@ public class Accounts implements AccountClient, AccessClient {
         var sql = "SELECT account_id, status FROM auth.auth_account WHERE "
                 // Our own tokens come from phone and PIN, so they never speak for a staff account (no MFA).
                 + (own ? "account_id = ?::uuid AND kind <> 'STAFF'" : "external_issuer = ? AND external_subject = ?");
-        record Found(UUID id, String status) {}
-        Found f = db.sql(sql).params(own ? new Object[] {subject} : new Object[] {issuer, subject})
-                .query((rs, i) -> new Found(rs.getObject(1, UUID.class), rs.getString(2)))
+        record Row(UUID id, String status) {}
+        Row f = db.sql(sql).params(own ? new Object[] {subject} : new Object[] {issuer, subject})
+                .query((rs, i) -> new Row(rs.getObject(1, UUID.class), rs.getString(2)))
                 .optional().orElse(null);
         if (f == null) return new Cached(null, false, List.of(), now);
         List<Dated> grants = db.sql("""
