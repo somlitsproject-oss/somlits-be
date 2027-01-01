@@ -1,5 +1,7 @@
 package so.molfr.somlits.audit.svc.app;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -7,7 +9,9 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -16,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import so.molfr.somlits.audit.AuditClient;
 import so.molfr.somlits.audit.AuditEvent;
+import so.molfr.somlits.audit.PersonalData;
 import so.molfr.somlits.common.ApiException;
 
 /** Reading the trail is itself audited; if that entry cannot be saved, no data is returned. */
@@ -33,7 +38,10 @@ public class SearchEntries {
     private final JdbcClient db;
     private final AuditClient audit;
 
-    SearchEntries(JdbcClient db, AuditClient audit) {
+    private final ObjectMapper json;
+
+    SearchEntries(JdbcClient db, AuditClient audit, ObjectMapper json) {
+        this.json = json;
         this.db = db;
         this.audit = audit;
     }
@@ -43,6 +51,13 @@ public class SearchEntries {
         boolean dated = q.from() != null && q.to() != null;
         if (q.recordId() == null && (!dated || ChronoUnit.DAYS.between(q.from(), q.to()) > 31)) {
             throw new ApiException("BAD_RANGE", 422, "Give from and to, at most 31 days apart, or a recordId");
+        }
+        // What was searched for is kept in the trail for good.
+        // shortcut: refuses any bare 8-14 digit value; allow it if a record type ever uses such IDs.
+        for (String v : new String[] {q.recordType(), q.recordId(), q.action(), q.district()}) {
+            if (v != null && PersonalData.looksLikeNumber(v)) {
+                throw new ApiException("PERSONAL_DATA", 422, "Do not search by a phone or ID number");
+            }
         }
         int limit = q.limit() == null ? 50 : Math.max(1, Math.min(200, q.limit()));
         var sql = new StringBuilder("SELECT * FROM audit.audit_entry WHERE true");
@@ -77,7 +92,7 @@ public class SearchEntries {
             next = ChronoUnit.MICROS.between(Instant.EPOCH, last.entry().occurredAt()) + "_" + last.eventNo();
         }
         audit.record(AuditEvent.of("VIEW").record("AUDIT_TRAIL",
-                q.recordId() != null ? q.recordId() : q.from() + ".." + q.to()).build());
+                q.recordId() != null ? q.recordId() : q.from() + ".." + q.to()).change(null, filters(q)).build());
         return new Page(rows.stream().map(Row::entry).toList(), next);
     }
 
@@ -92,6 +107,21 @@ public class SearchEntries {
                 .optional().orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such entry"));
         audit.record(AuditEvent.of("VIEW").record("AUDIT_ENTRY", id).build());
         return d;
+    }
+
+    /** Who or what was looked for, as JSON; filters that were not used are left out. */
+    private String filters(Query q) {
+        var used = new LinkedHashMap<String, String>();
+        var all = Arrays.asList(q.from(), q.to(), q.recordType(), q.recordId(), q.actorId(), q.action(), q.district());
+        var names = List.of("from", "to", "recordType", "recordId", "actorId", "action", "district");
+        for (int i = 0; i < names.size(); i++) {
+            if (all.get(i) != null) used.put(names.get(i), all.get(i).toString());
+        }
+        try {
+            return json.writeValueAsString(used);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static void add(StringBuilder sql, Map<String, Object> params, String clause, String name, Object value) {

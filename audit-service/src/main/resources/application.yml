@@ -4,6 +4,10 @@ server:
 spring:
   application:
     name: somlits-audit
+  task:
+    scheduling:
+      pool:
+        size: 4                        # so a long chain check does not hold up sealing and warnings
   datasource:                          # each service has its own database
     url: ${SOMLITS_DB_URL}
     username: ${SOMLITS_DB_USER}

@@ -40,7 +40,10 @@ class Problems {
     void record(HttpServletRequest request) {
         // A phone number in the address would make audit refuse the entry, so hide it first.
         String uri = request.getRequestURI().replaceAll("(\\+|%2[Bb])\\d{8,}", "+hidden");
+        // The caller chooses the length, and one too long to index would leave the refusal unrecorded.
+        String endpoint = request.getMethod() + " " + uri;
+        if (endpoint.length() > 500) endpoint = endpoint.substring(0, 500);
         audit.recordAlways(AuditEvent.of("ACCESS_DENIED").outcome(AuditEvent.Outcome.DENIED)
-                .record("ENDPOINT", request.getMethod() + " " + uri).build());
+                .record("ENDPOINT", endpoint).build());
     }
 }

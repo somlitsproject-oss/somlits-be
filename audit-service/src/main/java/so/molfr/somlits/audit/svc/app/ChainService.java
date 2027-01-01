@@ -6,14 +6,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,6 +45,25 @@ public class ChainService {
             e.actor_label, e.actor_role, e.channel, e.device_id, e.ip_address, e.latitude::text, e.longitude::text,
             e.district_code, e.record_type, e.record_id, e.old_value, e.new_value, e.reason, e.correlation_id""";
     private static final int FIELDS = 21;
+
+    /**
+     * The oldest rows of the queue, each looked up by key. A plain join reads the whole month instead.
+     * Column 4 is set when the entry is already in the chain; the entry columns are null when there is no entry.
+     */
+    public static final String WAITING = "SELECT p.event_no, p.occurred_at, p.entry_id, c.sealed, " + COLUMNS + " "
+            + "FROM (SELECT * FROM audit.audit_pending ORDER BY event_no LIMIT " + BATCH + ") p "
+            + "LEFT JOIN LATERAL (SELECT * FROM audit.audit_entry x "
+            + "WHERE x.entry_id = p.entry_id AND x.occurred_at = p.occurred_at OFFSET 0) e ON true "
+            + "LEFT JOIN LATERAL (SELECT true AS sealed FROM audit.audit_chain y "
+            + "WHERE y.entry_id = p.entry_id OFFSET 0) c ON true "
+            + "ORDER BY p.event_no";
+
+    /** Counts entries still waiting after a minute, among the oldest in the queue; each is looked up by key. */
+    public static final String LATE = """
+            SELECT count(*) FROM (SELECT * FROM audit.audit_pending ORDER BY event_no LIMIT 100) p
+            JOIN LATERAL (SELECT x.recorded_at FROM audit.audit_entry x
+              WHERE x.entry_id = p.entry_id AND x.occurred_at = p.occurred_at OFFSET 0) e ON true
+            WHERE e.recorded_at < now() - interval '1 minute'""";
 
     public record Check(Instant checkedAt, boolean ok, long checkedThrough, Long brokenAt, String problem) {}
 
@@ -71,25 +94,25 @@ public class ChainService {
     public int seal() {
         int total = 0;
         for (int round = 0; round < ROUNDS; round++) {
-            int sealed = tx.execute(status -> sealBatch());
-            total += sealed;
-            if (sealed < BATCH) break;
+            Sealed batch = tx.execute(status -> sealBatch());
+            total += batch.chained();
+            if (batch.taken() < BATCH) break;
         }
         return total;
     }
 
-    private int sealBatch() {
+    private record Sealed(int taken, int chained) {}
+
+    private Sealed sealBatch() {
         boolean mine = db.sql("SELECT pg_try_advisory_xact_lock(hashtext('audit.seal'))")
                 .query(Boolean.class).single();
-        if (!mine) return 0;
-        var pending = db.sql("SELECT p.event_no, p.occurred_at, " + COLUMNS + " " + """
-                 FROM audit.audit_pending p
-                 JOIN audit.audit_entry e ON e.entry_id = p.entry_id AND e.occurred_at = p.occurred_at
-                 ORDER BY p.event_no LIMIT\s""" + BATCH)
-                .query((rs, i) -> new Row(rs.getLong(1), UUID.fromString(rs.getString(3)),
-                        rs.getTimestamp(2).toInstant(), null, null, fields(rs, 3)))
+        if (!mine) return new Sealed(0, 0);
+        var pending = db.sql(WAITING)
+                .query((rs, i) -> new Row(rs.getLong(1), // here the row's number is its event_no
+                        rs.getObject(4) != null || rs.getString(5) == null ? null : rs.getObject(3, UUID.class),
+                        rs.getTimestamp(2).toInstant(), null, null, fields(rs, 5)))
                 .list();
-        if (pending.isEmpty()) return 0;
+        if (pending.isEmpty()) return new Sealed(0, 0);
 
         record Tail(long chainNo, byte[] hash) {}
         Tail tail = db.sql("SELECT chain_no, hash FROM audit.audit_chain ORDER BY chain_no DESC LIMIT 1")
@@ -100,18 +123,24 @@ public class ChainService {
         var links = new ArrayList<Object[]>(pending.size());
         var done = new ArrayList<Object[]>(pending.size());
         Timestamp now = Timestamp.from(clock.instant());
+        var seen = new HashSet<UUID>();
         for (Row row : pending) {
+            done.add(new Object[] {row.chainNo()});
+            // Already sealed, queued twice, or no such entry: sealing it would fail and block everything behind it.
+            if (row.entryId() == null || !seen.add(row.entryId())) continue;
             byte[] hash = ChainHash.of(key, previous, row.fields());
             links.add(new Object[] {++chainNo, row.entryId(), Timestamp.from(row.occurredAt()), ChainHash.VERSION,
                     previous, hash, now});
-            done.add(new Object[] {row.chainNo()}); // here the row's number is its event_no
             previous = hash;
         }
         jdbc.batchUpdate("""
                 INSERT INTO audit.audit_chain (chain_no, entry_id, occurred_at, version, prev_hash, hash, sealed_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)""", links);
         jdbc.batchUpdate("DELETE FROM audit.audit_pending WHERE event_no = ?", done);
-        return pending.size();
+        if (links.size() < pending.size()) {
+            log.warn("Removed {} rows from the sealing queue that could not be sealed", pending.size() - links.size());
+        }
+        return new Sealed(pending.size(), links.size());
     }
 
     private static List<String> fields(java.sql.ResultSet rs, int first) throws java.sql.SQLException {
@@ -164,9 +193,10 @@ public class ChainService {
             result = broken(0, null, "The check could not run: " + e.getClass().getSimpleName());
         }
         if (!result.ok()) log.error("AUDIT CHAIN BROKEN at {}: {}", result.brokenAt(), result.problem());
-        db.sql("INSERT INTO audit.audit_check (checked_at, ok, checked_through, broken_at, problem) VALUES (?, ?, ?, ?, ?)")
+        db.sql("INSERT INTO audit.audit_check (checked_at, ok, checked_through, broken_at, problem, mac) "
+                + "VALUES (?, ?, ?, ?, ?, ?)")
                 .params(Arrays.asList(Timestamp.from(result.checkedAt()), result.ok(), result.checkedThrough(),
-                        result.brokenAt(), result.problem()))
+                        result.brokenAt(), result.problem(), signature(result)))
                 .update();
         return result;
     }
@@ -206,19 +236,21 @@ public class ChainService {
                   SELECT 1 FROM audit.audit_chain c WHERE c.chain_no = a.chain_no AND c.hash = a.hash)
                 ORDER BY a.chain_no LIMIT 1""").query(Long.class).optional();
         if (lost.isPresent()) return broken(last, lost.get(), "An anchored row is missing or was rebuilt");
-        if (!Files.exists(anchorFile) && db.sql("SELECT count(*) FROM audit.audit_anchor WHERE location = ?")
-                .param(anchorFile.toString()).query(Long.class).single() > 0) {
-            return broken(last, null, "The anchor file is missing");
-        }
+        // Read the notes before the file: anchor() writes the file first, so a running anchor cannot look like a loss.
+        var noted = db.sql("SELECT chain_no, hash FROM audit.audit_anchor WHERE location = ?")
+                .param(anchorFile.toString())
+                .query((rs, i) -> rs.getLong(1) + " " + HexFormat.of().formatHex(rs.getBytes(2))).list();
         try {
-            if (Files.exists(anchorFile)) {
-                for (String line : Files.readAllLines(anchorFile)) {
-                    String[] p = line.split(" ");
-                    long no = Long.parseLong(p[0]);
-                    boolean present = db.sql("SELECT count(*) FROM audit.audit_chain WHERE chain_no = ? AND hash = ?")
-                            .params(no, HexFormat.of().parseHex(p[1])).query(Long.class).single() == 1;
-                    if (!present) return broken(last, no, "An anchored row is missing or was rebuilt");
-                }
+            var lines = Files.exists(anchorFile) ? Files.readAllLines(anchorFile) : List.<String>of();
+            if (!new HashSet<>(lines).containsAll(noted)) {
+                return broken(last, null, "The anchor file is missing or has been shortened");
+            }
+            for (String line : lines) {
+                String[] p = line.split(" ");
+                long no = Long.parseLong(p[0]);
+                boolean present = db.sql("SELECT count(*) FROM audit.audit_chain WHERE chain_no = ? AND hash = ?")
+                        .params(no, HexFormat.of().parseHex(p[1])).query(Long.class).single() == 1;
+                if (!present) return broken(last, no, "An anchored row is missing or was rebuilt");
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -238,18 +270,39 @@ public class ChainService {
             return broken(last, null, outside + " entries are outside the chain: "
                     + "added directly, or removed from the sealing queue");
         }
-        return new Check(clock.instant(), true, last, null, null);
+        return new Check(now(), true, last, null, null);
     }
 
     private Check broken(long through, Long at, String problem) {
-        return new Check(clock.instant(), false, through, at, problem);
+        return new Check(now(), false, through, at, problem);
     }
 
+    /** To the microsecond, as the database keeps it, so the signature still matches when read back. */
+    private Instant now() {
+        return clock.instant().truncatedTo(ChronoUnit.MICROS);
+    }
+
+    private byte[] signature(Check c) {
+        return ChainHash.of(key, "audit_check".getBytes(StandardCharsets.US_ASCII), Arrays.asList(
+                c.checkedAt().toString(), String.valueOf(c.ok()), String.valueOf(c.checkedThrough()),
+                String.valueOf(c.brokenAt()), c.problem()));
+    }
+
+    /**
+     * The newest result this service signed. Rows written by anyone else are passed over, and ordering by the
+     * signed time means an old result written again does not become the newest.
+     */
     public Check lastCheck() {
-        return db.sql("SELECT checked_at, ok, checked_through, broken_at, problem FROM audit.audit_check ORDER BY check_no DESC LIMIT 1")
-                .query((rs, i) -> new Check(rs.getTimestamp(1).toInstant(), rs.getBoolean(2), rs.getLong(3),
-                        rs.getObject(4, Long.class), rs.getString(5)))
-                .optional().orElse(null);
+        try (var rows = db.sql("SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
+                        + "ORDER BY checked_at DESC, check_no DESC")
+                .query((rs, i) -> {
+                    var check = new Check(rs.getTimestamp(1).toInstant(), rs.getBoolean(2), rs.getLong(3),
+                            rs.getObject(4, Long.class), rs.getString(5));
+                    return MessageDigest.isEqual(signature(check), rs.getBytes(6)) ? Optional.of(check)
+                            : Optional.<Check>empty();
+                }).stream()) {
+            return rows.flatMap(Optional::stream).findFirst().orElse(null);
+        }
     }
 
     public long lastSealed() {
@@ -258,10 +311,7 @@ public class ChainService {
 
     public List<String> warnings() {
         var warnings = new ArrayList<String>();
-        if (db.sql("""
-                SELECT count(*) FROM audit.audit_pending p JOIN audit.audit_entry e
-                  ON e.entry_id = p.entry_id AND e.occurred_at = p.occurred_at
-                WHERE e.recorded_at < now() - interval '1 minute'""").query(Long.class).single() > 0) {
+        if (db.sql(LATE).query(Long.class).single() > 0) {
             warnings.add("Entries have waited over 1 minute to be sealed");
         }
         if (db.sql("SELECT count(*) FROM audit.audit_entry_default").query(Long.class).single() > 0) {

@@ -366,5 +366,205 @@ class AuditTest extends ServiceTest {
         edit(2);
         assertFalse(chain.verifyRecent().ok());
     }
-}
 
+    @Test @Req("NFR-16")
+    void theSealerDoesNotReadAWholeMonthToFindWhatIsWaiting() {
+        clear();
+        admin.execute("""
+                WITH e AS (INSERT INTO audit.audit_entry (entry_id, event_no, occurred_at, action, outcome, actor_label,
+                    channel, correlation_id)
+                  SELECT gen_random_uuid(), nextval('audit.event_no'), timestamptz '2026-12-15', 'LOAD', 'SUCCESS',
+                    'load', 'SYSTEM', 'x' FROM generate_series(1, 20000) RETURNING event_no, entry_id, occurred_at)
+                INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e ORDER BY event_no LIMIT 5000""");
+        admin.execute("ANALYZE audit.audit_entry; ANALYZE audit.audit_pending");
+        var plan = admin.queryForList("EXPLAIN (ANALYZE) " + ChainService.WAITING, String.class);
+        assertTrue(plan.stream().noneMatch(l -> l.contains("Seq Scan on audit_entry_2026_12") && !l.contains("never executed")),
+                String.join("\n", plan));
+    }
+
+    @Test @Req({"NFR-13", "US-AUD-01"})
+    void badRowsInTheSealingQueueDoNotStopSealing() {
+        sealedTrail();
+        // a sealed entry queued again, and a row for an entry that does not exist
+        app.execute("INSERT INTO audit.audit_pending SELECT 0, entry_id, occurred_at FROM audit.audit_chain");
+        app.execute("INSERT INTO audit.audit_pending VALUES (-1, gen_random_uuid(), now())");
+        audit.record(event("later"));
+        // and the new one queued twice
+        app.execute("INSERT INTO audit.audit_pending SELECT -2, entry_id, occurred_at FROM audit.audit_pending "
+                + "WHERE event_no > 0");
+        assertEquals(1, chain.seal());
+        assertEquals(0, count("SELECT count(*) FROM audit.audit_pending"));
+        assertTrue(chain.verify().ok());
+    }
+
+    @Test @Req("NFR-13")
+    void aRemovedOrShortenedAnchorFileStaysReported() throws Exception {
+        var file = java.nio.file.Path.of("target/audit-anchor.log");
+        sealedTrail();
+        chain.anchor();
+        java.nio.file.Files.delete(file);
+        addAndSeal("two");
+        chain.anchor(); // the next hourly run writes a new file
+        var result = chain.verify();
+        assertFalse(result.ok());
+        assertTrue(result.problem().contains("anchor file"), result.problem());
+
+        clear();
+        tamper("DELETE FROM audit.audit_anchor");
+        java.nio.file.Files.delete(file);
+        addAndSeal("one");
+        chain.anchor();
+        addAndSeal("two");
+        chain.anchor();
+        assertTrue(chain.verify().ok());
+        var lines = java.nio.file.Files.readAllLines(file);
+        java.nio.file.Files.write(file, lines.subList(1, 2));
+        assertFalse(chain.verify().ok());
+    }
+
+    @Test @Req("FR-UR-105")
+    void aRefusedRequestOnAVeryLongAddressIsStillRecorded() throws Exception {
+        String path = "/v1/audit-entries/" + (UUID.randomUUID() + "-").repeat(10)
+                + java.util.stream.Stream.generate(() -> UUID.randomUUID().toString()).limit(150)
+                        .collect(java.util.stream.Collectors.joining());
+        var stranger = so.molfr.somlits.test.DevStaff.token("nobody", clock.instant(), true);
+        assertEquals(403, call("GET", path, stranger, null).status());
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'ACCESS_DENIED'"));
+    }
+
+    @Autowired org.springframework.scheduling.TaskScheduler scheduler;
+
+    @Test @Req("NFR-16")
+    void aLongJobDoesNotHoldUpTheOtherJobs() throws Exception {
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var otherRan = new java.util.concurrent.CountDownLatch(1);
+        try {
+            scheduler.schedule(() -> {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, java.time.Instant.now());
+            scheduler.schedule(otherRan::countDown, java.time.Instant.now().plusMillis(100));
+            assertTrue(otherRan.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    private static final String KEY = "local-only-internal-key-not-for-production";
+
+    @Test @Req({"NFR-13", "US-AUD-01"})
+    void aMadeUpCheckResultDoesNotHideAFailure() {
+        sealedTrail(); // leaves a real "ok" result behind
+        app.execute(FORGE);
+        chain.verify();
+        app.execute("INSERT INTO audit.audit_check (checked_at, ok, checked_through) "
+                + "VALUES (now() + interval '100 days', true, 999999)");
+        assertFalse(chain.lastCheck().ok());
+        // the old real "ok" result, written again
+        app.execute("INSERT INTO audit.audit_check (checked_at, ok, checked_through, broken_at, problem, mac) "
+                + "SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
+                + "WHERE ok AND mac IS NOT NULL");
+        assertFalse(chain.lastCheck().ok());
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("last chain check failed")));
+    }
+
+    @Test @Req("FR-UR-105")
+    void anEntryTheDatabaseCannotStoreIsRefusedAndReported() throws Exception {
+        var longId = java.util.stream.Stream.generate(() -> UUID.randomUUID().toString()).limit(100)
+                .collect(java.util.stream.Collectors.joining());
+        var tooLong = delivered(UUID.randomUUID(), null);
+        tooLong.put("recordType", "THING");
+        tooLong.put("recordId", longId);
+        var badDate = delivered(UUID.randomUUID(), null);
+        badDate.put("occurredAt", "+999999999-01-01T00:00:00Z");
+        for (var bad : java.util.List.of(tooLong, badDate)) {
+            assertEquals(422, call("POST", "/internal/audit", null, bad, "X-Internal-Key", KEY).status());
+        }
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("2 entries were refused")),
+                chain.warnings().toString());
+        var batch = call("POST", "/internal/audit/batch", null,
+                java.util.List.of(tooLong, delivered(UUID.randomUUID(), null)), "X-Internal-Key", KEY);
+        assertEquals(200, batch.status());
+        assertEquals(1, batch.body().path("refused").size());
+        var nul = delivered(UUID.randomUUID(), null);
+        nul.put("action", "NUL\u0000HERE");
+        nul.put("deviceId", "d\u00001");
+        assertEquals(204, call("POST", "/internal/audit", null, nul, "X-Internal-Key", KEY).status());
+    }
+
+    @Test @Req("FR-DP-10")
+    void personalDataUnderOtherNamesIsRefused() throws Exception {
+        for (String value : new String[] {"{\"phoneNumber\":\"x\"}", "{\"mobile_no\":\"x\"}", "{\"email\":\"x\"}",
+                "{\"dateOfBirth\":\"x\"}", "{\"first_name\":\"x\"}", "{\"contact\":\"a.b@example.so\"}"}) {
+            var sent = delivered(UUID.randomUUID(), value);
+            assertEquals(422, call("POST", "/internal/audit", null, sent, "X-Internal-Key", KEY).status(), value);
+        }
+        for (String field : new String[] {"deviceId", "actorRole"}) {
+            var sent = delivered(UUID.randomUUID(), null);
+            sent.put(field, "+252610000001");
+            assertEquals(422, call("POST", "/internal/audit", null, sent, "X-Internal-Key", KEY).status(), field);
+        }
+        var auditor = staff("R22", Scope.NATIONAL).token();
+        var searched = call("GET", "/v1/audit-entries?recordId=0610000001", auditor, null);
+        assertEquals("PERSONAL_DATA", searched.code());
+        assertEquals(0, count("SELECT count(*) FROM audit.audit_entry WHERE record_id = '0610000001'"));
+        // a phone number sent as the device name is left out, and the request still works
+        assertEquals(200, call("GET", "/v1/audit-entries?recordId=device", auditor, null,
+                "X-Device-Id", "0610000001").status());
+        assertEquals(0, count("SELECT count(*) FROM audit.audit_entry WHERE device_id = '0610000001'"));
+    }
+
+    @Test @Req({"FR-UR-105", "FR-DP-10"})
+    void theRecordedSearchSaysWhatWasLookedFor() throws Exception {
+        var auditor = staff("R22", Scope.NATIONAL).token();
+        UUID person = UUID.randomUUID();
+        String day = LocalDate.now(ZoneOffset.UTC).toString();
+        assertEquals(200, call("GET", "/v1/audit-entries?from=" + day + "&to=" + day + "&actorId=" + person
+                + "&action=SIGN_IN&district=0703", auditor, null).status());
+        String filters = admin.queryForObject("SELECT new_value FROM audit.audit_entry WHERE record_type = 'AUDIT_TRAIL' "
+                + "ORDER BY event_no DESC LIMIT 1", String.class);
+        for (String part : new String[] {person.toString(), "SIGN_IN", "0703", day}) {
+            assertTrue(filters != null && filters.contains(part), part + " in " + filters);
+        }
+    }
+
+    private void load(int rows, int waiting) {
+        clear();
+        admin.execute("""
+                WITH e AS (INSERT INTO audit.audit_entry (entry_id, event_no, occurred_at, recorded_at, action, outcome,
+                    actor_label, channel, correlation_id, record_type, record_id)
+                  SELECT gen_random_uuid(), nextval('audit.event_no'), timestamptz '2026-12-15',
+                    timestamptz '2026-12-15', 'LOAD', 'SUCCESS', 'load', 'SYSTEM', 'x', 'THING', 'r' || g
+                  FROM generate_series(1, %d) g RETURNING event_no, entry_id, occurred_at)
+                INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e ORDER BY event_no LIMIT %d"""
+                .formatted(rows, waiting));
+        admin.execute("ANALYZE audit.audit_entry; ANALYZE audit.audit_pending");
+    }
+
+    private String plan(String sql) {
+        return String.join("\n", admin.queryForList("EXPLAIN (ANALYZE) " + sql, String.class));
+    }
+
+    @Test @Req("NFR-16")
+    void searchByActionOrRecordAloneUsesAnIndex() {
+        load(20000, 0);
+        String month = " AND occurred_at >= '2026-12-01' AND occurred_at < '2027-01-01' "
+                + "ORDER BY occurred_at DESC, event_no DESC LIMIT 51";
+        String action = plan("SELECT * FROM audit.audit_entry WHERE action = 'RARE'" + month);
+        assertTrue(action.contains("2026_12_action_occurred_at_idx"), action);
+        String record = plan("SELECT * FROM audit.audit_entry WHERE record_id = 'r7'" + month);
+        assertTrue(record.contains("2026_12_record_id_occurred_at_idx"), record);
+    }
+
+    @Test @Req("NFR-16")
+    void theWaitingWarningDoesNotReadAWholeMonth() {
+        load(20000, 5000);
+        String plan = plan(ChainService.LATE);
+        assertTrue(plan.lines().noneMatch(l -> l.contains("Seq Scan on audit_entry_2026_12")
+                && !l.contains("never executed")), plan);
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("waited over 1 minute")));
+    }
+}

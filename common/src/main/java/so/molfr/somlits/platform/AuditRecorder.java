@@ -65,6 +65,8 @@ public class AuditRecorder implements AuditClient {
         String channel = e.channel() != null ? e.channel() : header(request, "X-Channel", "[A-Z_]{3,10}");
         if (channel == null || !CHANNELS.contains(channel)) channel = request == null ? "SYSTEM" : "WEB";
         String device = e.deviceId() != null ? e.deviceId() : header(request, "X-Device-Id", "[A-Za-z0-9-]{1,40}");
+        // Left out, not refused: a bad header must not fail the user's request.
+        if (device != null && PersonalData.looksLikeNumber(device)) device = null;
         String ip = e.ipAddress() != null || request == null ? e.ipAddress() : request.getRemoteAddr();
         Double lat = e.latitude(), lon = e.longitude();
         String gps = header(request, "X-Gps", "-?\\d{1,2}(\\.\\d+)?,-?\\d{1,3}(\\.\\d+)?");
