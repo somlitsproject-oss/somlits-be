@@ -27,7 +27,11 @@ public class StaffAccounts {
     public record Role(UUID assignmentId, String roleCode, ScopeLevel scopeLevel, String scopeCode,
                        Instant validTo, boolean acting) {}
     public record Details(UUID accountId, String kind, String status, String staffNumber, String fullName,
-                          String nationalId, String phone, String office, String job, List<Role> roles) {}
+                          String nationalId, String phone, String office, String job, List<Role> roles) {
+        public Details withoutNationalId() {
+            return new Details(accountId, kind, status, staffNumber, fullName, null, phone, office, job, roles);
+        }
+    }
     public record Summary(UUID accountId, String status, String staffNumber, String fullName, String office,
                           String job) {}
 
@@ -77,6 +81,35 @@ public class StaffAccounts {
         }
         for (NewRole r : staff.roles()) accounts.grantRole(id, r.roleCode(), r.scope(), r.validTo(), r.acting(), by);
         return id;
+    }
+
+    /** Corrects the details and keeps the old ones (FR-UR-96). Roles are changed separately. */
+    @Transactional
+    public void update(UUID accountId, String fullName, String nationalId, String phone, String office, String job,
+                       UUID by) {
+        accounts.lockPhone(phone);
+        accounts.requireOpen(accountId);
+        if (!exists("SELECT count(*) FROM auth.staff_profile WHERE account_id = ?", accountId)) {
+            throw new ApiException("NOT_FOUND", 404, "No staff details for this account");
+        }
+        if (exists("SELECT count(*) FROM auth.staff_profile WHERE national_id = ? AND account_id <> ?",
+                nationalId, accountId)) {
+            throw new ApiException("NATIONAL_ID_IN_USE", 422, "This national ID already has an account");
+        }
+        if (accounts.phoneTaken(phone, accountId)) {
+            throw new ApiException("PHONE_IN_USE", 422, "This phone already has an account");
+        }
+        db.sql("""
+                INSERT INTO auth.account_history
+                (account_id, full_name, national_id, phone, office, job, changed_by, changed_at)
+                SELECT account_id, full_name, national_id, phone, office, job, ?, ?
+                FROM auth.staff_profile WHERE account_id = ?""")
+                .params(by, Timestamp.from(clock.instant()), accountId).update();
+        db.sql("""
+                UPDATE auth.staff_profile SET full_name = ?, national_id = ?, phone = ?, office = ?, job = ?
+                WHERE account_id = ?""")
+                .params(fullName, nationalId, phone, office, job, accountId).update();
+        audit.record(AuditEvent.of("ACCOUNT_UPDATED").record("ACCOUNT", accountId).build());
     }
 
     @Transactional

@@ -12,5 +12,8 @@ public record Key<T>(String name, Class<T> type, String fallback) {
     public static final Key<Integer> OTP_MAX_SENDS = new Key<>("auth.otp.max-sends-per-hour", Integer.class, "3");
     public static final Key<Duration> ACCESS_TTL = new Key<>("auth.access-token.ttl", Duration.class, "PT15M");
     public static final Key<Duration> REFRESH_TTL = new Key<>("auth.refresh-token.ttl", Duration.class, "P30D");
+    public static final Key<Integer> PIN_LOCKS_BEFORE_RESET =
+            new Key<>("auth.pin.locks-before-reset", Integer.class, "3");
+    public static final Key<Duration> SESSION_MAX = new Key<>("auth.session.max-age", Duration.class, "P90D");
     public static final Key<Boolean> SELF_REGISTRATION = new Key<>("registration.self-service.enabled", Boolean.class, "true");
 }

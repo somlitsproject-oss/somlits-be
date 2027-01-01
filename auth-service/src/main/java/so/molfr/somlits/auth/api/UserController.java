@@ -3,6 +3,8 @@ package so.molfr.somlits.auth.api;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,6 +17,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -45,6 +48,14 @@ class UserController {
     record Created(UUID accountId, String staffNumber) {}
     record UserPage(List<Summary> items, String next) {}
     record SuspendRequest(String reason) {}
+    record PhoneChange(String phone, String code, String pin) {}
+    record BulkRequest(Boolean checkOnly, List<StaffRequest> users) {}
+    record RowResult(int row, UUID accountId, String staffNumber, String error, String message) {}
+    record BulkResult(List<RowResult> rows) {}
+
+    private static final int MAX_ROWS = 200;
+    /** Besides R21: auditors read everything, the help desk reads without the national ID. */
+    private static final List<String> READERS = List.of("R21", "R22", "R23");
 
     private final Accounts accounts;
     private final OrgClient org;
@@ -53,9 +64,10 @@ class UserController {
     private final StaffAccounts staffAccounts;
     private final StaffNumbers numbers;
     private final ObjectProvider<StaffIssuer> issuer;
+    private final SignIn signIn;
 
     UserController(Accounts accounts, StaffAccounts staffAccounts, StaffNumbers numbers,
-                   ObjectProvider<StaffIssuer> issuer, OrgClient org,
+                   ObjectProvider<StaffIssuer> issuer, OrgClient org, SignIn signIn,
                    @Value("${somlits.auth.granter-roles:R21}") Set<String> granterRoles) {
         this.accounts = accounts;
         this.staffAccounts = staffAccounts;
@@ -63,6 +75,7 @@ class UserController {
         this.issuer = issuer;
         this.org = org;
         this.granterRoles = granterRoles;
+        this.signIn = signIn;
     }
 
     @GetMapping("/me")
@@ -74,15 +87,62 @@ class UserController {
     @ResponseStatus(HttpStatus.CREATED)
     Created create(@RequestBody StaffRequest body) {
         requireGranter();
+        return save(checkedStaff(body));
+    }
+
+    /** One result for each row; a bad row does not stop the others. With checkOnly nothing is saved. */
+    @PostMapping("/users/bulk")
+    BulkResult bulk(@RequestBody BulkRequest body) {
+        requireGranter();
+        if (body.users() == null || body.users().isEmpty() || body.users().size() > MAX_ROWS) {
+            throw new ApiException("BAD_VALUE", 422, "Give 1 to " + MAX_ROWS + " users");
+        }
+        Set<String> seen = new HashSet<>();
+        List<RowResult> rows = new ArrayList<>();
+        for (int i = 0; i < body.users().size(); i++) {
+            int row = i + 1;
+            try {
+                NewStaff staff = checkedStaff(body.users().get(i));
+                // A check saves nothing, so rows are also compared with the rows before them.
+                if (!seen.add("id:" + staff.nationalId())) {
+                    throw new ApiException("NATIONAL_ID_IN_USE", 422, "This national ID is in an earlier row");
+                }
+                if (!seen.add("phone:" + staff.phone())) {
+                    throw new ApiException("PHONE_IN_USE", 422, "This phone is in an earlier row");
+                }
+                if (!seen.add("sign-in:" + staff.subject())) {
+                    throw new ApiException("ACCOUNT_EXISTS", 422, "This sign-in is in an earlier row");
+                }
+                if (Boolean.TRUE.equals(body.checkOnly())) {
+                    staffAccounts.refuseDuplicates(staff);
+                    rows.add(new RowResult(row, null, null, null, null));
+                } else {
+                    Created made = save(staff);
+                    rows.add(new RowResult(row, made.accountId(), made.staffNumber(), null, null));
+                }
+            } catch (ApiException e) {
+                rows.add(new RowResult(row, null, null, e.code(), e.getMessage()));
+            } catch (AccessDeniedException e) {
+                rows.add(new RowResult(row, null, null, "FORBIDDEN", e.getMessage()));
+            }
+        }
+        return new BulkResult(rows);
+    }
+
+    private NewStaff checkedStaff(StaffRequest body) {
+        if (body == null) throw new ApiException("BAD_VALUE", 422, "The row is empty");
         if (body.roles() == null || body.roles().isEmpty() || body.roles().size() > 20) {
             throw new ApiException("BAD_VALUE", 422, "Give at least one role");
         }
         var roles = body.roles().stream().map(this::checked).toList();
         StaffIssuer entra = issuer.getIfAvailable();
         if (entra == null) throw new ApiException("STAFF_SIGN_IN_OFF", 503, "Staff sign-in is not configured");
-        var staff = new NewStaff(text(body.fullName(), "full name"), text(body.nationalId(), "national ID"),
+        return new NewStaff(text(body.fullName(), "full name"), text(body.nationalId(), "national ID"),
                 SignIn.phone(body.phone()), text(body.office(), "office"), text(body.job(), "job"),
                 entra.issuer(), text(body.entraObjectId(), "Entra object ID"), roles);
+    }
+
+    private Created save(NewStaff staff) {
         staffAccounts.refuseDuplicates(staff);
         UUID by = Caller.access().accountId();
         String number = numbers.next("staff:" + UUID.nameUUIDFromBytes(staff.subject().getBytes(UTF_8)),
@@ -92,17 +152,47 @@ class UserController {
 
     @GetMapping("/users/{id}")
     Details view(@PathVariable UUID id) {
-        requireAdminOver(id);
-        return staffAccounts.view(id);
+        requireReader();
+        var scopes = accounts.scopesOf(id);
+        if (READERS.stream().noneMatch(role -> covers(role, scopes))) {
+            throw new AccessDeniedException("You may not see this account");
+        }
+        Details details = staffAccounts.view(id);
+        return covers("R21", scopes) || covers("R22", scopes) ? details : details.withoutNationalId();
     }
 
     /** A page holds only the accounts inside the caller's area, so it may be short; follow next to the end. */
     @GetMapping("/users")
     UserPage list(@RequestParam(defaultValue = "") String after) {
-        requireGranter();
+        requireReader();
         var page = staffAccounts.page(after);
-        var mine = page.stream().filter(s -> covers(accounts.scopesOf(s.accountId()))).toList();
+        var mine = page.stream().filter(s -> {
+            var scopes = accounts.scopesOf(s.accountId());
+            return READERS.stream().anyMatch(role -> covers(role, scopes));
+        }).toList();
         return new UserPage(mine, StaffAccounts.isFullPage(page) ? page.getLast().staffNumber() : null);
+    }
+
+    @PutMapping("/users/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void update(@PathVariable UUID id, @RequestBody StaffRequest body) {
+        requireAdminOver(id);
+        staffAccounts.update(id, text(body.fullName(), "full name"), text(body.nationalId(), "national ID"),
+                SignIn.phone(body.phone()), text(body.office(), "office"), text(body.job(), "job"),
+                Caller.access().accountId());
+    }
+
+    @PostMapping("/users/{id}/close")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void close(@PathVariable UUID id, @RequestBody SuspendRequest body) {
+        requireAdminOver(id);
+        accounts.close(id, body.reason(), Caller.access().accountId());
+    }
+
+    @PostMapping("/me/phone")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void changePhone(@RequestBody PhoneChange body) {
+        signIn.changePhone(Caller.access().accountId(), body.phone(), body.code(), body.pin());
     }
 
     @PostMapping("/users/{id}/roles")
@@ -159,9 +249,15 @@ class UserController {
         accounts.unsuspend(id, body.reason(), Caller.access().accountId());
     }
 
-    private boolean covers(List<Scope> scopes) {
+    private void requireReader() {
+        if (Caller.access().grants().stream().noneMatch(g -> READERS.contains(g.roleCode()))) {
+            throw new AccessDeniedException("You may not see accounts");
+        }
+    }
+
+    private boolean covers(String role, List<Scope> scopes) {
         var areas = scopes.isEmpty() ? List.of(Scope.NATIONAL) : scopes;
-        return areas.stream().allMatch(scope -> Caller.has("R21", scope, org::stateOfRegion));
+        return areas.stream().allMatch(scope -> Caller.has(role, scope, org::stateOfRegion));
     }
 
     /** An account with no role has no area, so only a national administrator may act on it. */

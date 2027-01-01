@@ -47,7 +47,7 @@ public class Accounts implements AccountClient, AccessClient {
     public record Found(UUID accountId, boolean created) {}
 
     private record Dated(Grant grant, Instant validTo) {}
-    private record Cached(UUID accountId, boolean active, List<Dated> grants, Instant loaded) {}
+    private record Cached(UUID accountId, boolean active, Instant validUntil, List<Dated> grants, Instant loaded) {}
 
     private final JdbcClient db;
     private final Clock clock;
@@ -143,9 +143,7 @@ public class Accounts implements AccountClient, AccessClient {
         }
         if (accountId.equals(grantedBy)) throw new ApiException("SELF_GRANT", 422, "Nobody gives a role to themselves");
         // Two parallel grants to one account queue here, so they cannot both pass the pair check.
-        String kind = db.sql("SELECT kind FROM auth.auth_account WHERE account_id = ? FOR UPDATE").param(accountId)
-                .query(String.class).optional()
-                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such account"));
+        String kind = requireOpen(accountId);
         if (!AccountKind.STAFF.name().equals(kind) && !PIN_ROLES.contains(roleCode)) {
             throw new ApiException("ROLE_NOT_ALLOWED", 422, roleCode + " is for staff accounts only");
         }
@@ -204,10 +202,8 @@ public class Accounts implements AccountClient, AccessClient {
     @Transactional
     public void suspend(UUID accountId, String reason, UUID by) {
         requireReason(reason);
-        if (db.sql("UPDATE auth.auth_account SET status = 'SUSPENDED' WHERE account_id = ?")
-                .param(accountId).update() == 0) {
-            throw new ApiException("NOT_FOUND", 404, "No such account");
-        }
+        requireOpen(accountId);
+        db.sql("UPDATE auth.auth_account SET status = 'SUSPENDED' WHERE account_id = ?").param(accountId).update();
         db.sql("UPDATE auth.refresh_token SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL")
                 .params(Timestamp.from(clock.instant()), accountId).update();
         audit.record(AuditEvent.of("ACCOUNT_SUSPENDED").record("ACCOUNT", accountId).reason(reason).build());
@@ -217,12 +213,78 @@ public class Accounts implements AccountClient, AccessClient {
     @Transactional
     public void unsuspend(UUID accountId, String reason, UUID by) {
         requireReason(reason);
-        if (db.sql("UPDATE auth.auth_account SET status = 'ACTIVE' WHERE account_id = ?")
-                .param(accountId).update() == 0) {
-            throw new ApiException("NOT_FOUND", 404, "No such account");
-        }
+        requireOpen(accountId);
+        db.sql("UPDATE auth.auth_account SET status = 'ACTIVE' WHERE account_id = ?").param(accountId).update();
         audit.record(AuditEvent.of("ACCOUNT_UNSUSPENDED").record("ACCOUNT", accountId).reason(reason).build());
         forget();
+    }
+
+    /** For good: the record and its history stay, and nothing opens it again (FR-UR-100, FR-UR-104). */
+    @Transactional
+    public void close(UUID accountId, String reason, UUID by) {
+        requireReason(reason);
+        if (accountId.equals(by)) throw new ApiException("SELF_ACTION", 422, "Nobody closes their own account");
+        requireOpen(accountId);
+        db.sql("UPDATE auth.auth_account SET status = 'CLOSED' WHERE account_id = ?").param(accountId).update();
+        db.sql("UPDATE auth.refresh_token SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL")
+                .params(Timestamp.from(clock.instant()), accountId).update();
+        audit.record(AuditEvent.of("ACCOUNT_CLOSED").record("ACCOUNT", accountId).reason(reason).build());
+        forget();
+    }
+
+    @Transactional
+    public void closePinAccount(UUID accountId, String reason) {
+        requirePinAccount(accountId);
+        close(accountId, reason, null);
+    }
+
+    /** A keeper's access stops at this time; no time means it has no end (FR-UR-54). */
+    @Transactional
+    public void setEndDate(UUID accountId, Instant validUntil) {
+        requirePinAccount(accountId);
+        db.sql("UPDATE auth.auth_account SET valid_until = ? WHERE account_id = ?")
+                .params(Arrays.asList(validUntil == null ? null : Timestamp.from(validUntil), accountId)).update();
+        audit.record(AuditEvent.of("ACCOUNT_END_DATE_SET").record("ACCOUNT", accountId).build());
+        forget();
+    }
+
+    /** The registry gives an owner or keeper their role. Safe to repeat. */
+    @Transactional
+    public UUID grantRegistryRole(UUID accountId, String roleCode, Scope scope) {
+        requirePinAccount(accountId);
+        var held = db.sql("""
+                SELECT assignment_id FROM auth.role_assignment WHERE account_id = ? AND role_code = ?
+                  AND scope_level = ? AND scope_code = ? AND revoked_at IS NULL AND valid_to IS NULL""")
+                .params(accountId, roleCode, scope.level().name(), scope.code()).query(UUID.class).optional();
+        return held.orElseGet(() -> grantRole(accountId, roleCode, scope, null, false, null));
+    }
+
+    /** Locks the account until the transaction ends and returns its kind. A closed one cannot change. */
+    String requireOpen(UUID accountId) {
+        record Row(String kind, String status) {}
+        Row row = db.sql("SELECT kind, status FROM auth.auth_account WHERE account_id = ? FOR UPDATE")
+                .param(accountId).query((rs, i) -> new Row(rs.getString(1), rs.getString(2))).optional()
+                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such account"));
+        if ("CLOSED".equals(row.status())) throw new ApiException("ACCOUNT_CLOSED", 422, "This account is closed");
+        return row.kind();
+    }
+
+    private void requirePinAccount(UUID accountId) {
+        if (AccountKind.STAFF.name().equals(requireOpen(accountId))) {
+            throw new ApiException("NOT_ALLOWED", 422, "This is for owner and keeper accounts only");
+        }
+    }
+
+    boolean phoneTaken(String phone, UUID except) {
+        return db.sql("""
+                SELECT (SELECT count(*) FROM auth.auth_account WHERE phone = ? AND account_id <> ?)
+                     + (SELECT count(*) FROM auth.staff_profile WHERE phone = ? AND account_id <> ?)""")
+                .params(phone, except, phone, except).query(Long.class).single() > 0;
+    }
+
+    /** For a change already committed outside a Spring transaction annotation. */
+    void forgetNow() {
+        cache.clear();
     }
 
     private static void requireReason(String reason) {
@@ -287,20 +349,21 @@ public class Accounts implements AccountClient, AccessClient {
             if (c.accountId() != null) cache.put(key, c);
         }
         // End dates are checked on every call, not only when loaded.
-        return new Access(c.accountId(), c.active(), c.grants().stream()
+        boolean active = c.active() && (c.validUntil() == null || now.isBefore(c.validUntil()));
+        return new Access(c.accountId(), active, c.grants().stream()
                 .filter(d -> d.validTo() == null || now.isBefore(d.validTo())).map(Dated::grant).toList());
     }
 
     private Cached load(String issuer, String subject, Instant now) {
         boolean own = Tokens.ISSUER.equals(issuer);
-        var sql = "SELECT account_id, status FROM auth.auth_account WHERE "
+        var sql = "SELECT account_id, status, valid_until FROM auth.auth_account WHERE "
                 // Our own tokens come from phone and PIN, so they never speak for a staff account (no MFA).
                 + (own ? "account_id = ?::uuid AND kind <> 'STAFF'" : "external_issuer = ? AND external_subject = ?");
-        record Row(UUID id, String status) {}
+        record Row(UUID id, String status, Timestamp until) {}
         Row f = db.sql(sql).params(own ? new Object[] {subject} : new Object[] {issuer, subject})
-                .query((rs, i) -> new Row(rs.getObject(1, UUID.class), rs.getString(2)))
+                .query((rs, i) -> new Row(rs.getObject(1, UUID.class), rs.getString(2), rs.getTimestamp(3)))
                 .optional().orElse(null);
-        if (f == null) return new Cached(null, false, List.of(), now);
+        if (f == null) return new Cached(null, false, null, List.of(), now);
         List<Dated> grants = db.sql("""
                 SELECT role_code, scope_level, scope_code, valid_to FROM auth.role_assignment
                 WHERE account_id = ? AND revoked_at IS NULL AND valid_from <= ?""")
@@ -309,6 +372,7 @@ public class Accounts implements AccountClient, AccessClient {
                         new Scope(ScopeLevel.valueOf(rs.getString(2)), rs.getString(3))),
                         rs.getTimestamp(4) == null ? null : rs.getTimestamp(4).toInstant()))
                 .list();
-        return new Cached(f.id(), "ACTIVE".equals(f.status()), grants, now);
+        return new Cached(f.id(), "ACTIVE".equals(f.status()),
+                f.until() == null ? null : f.until().toInstant(), grants, now);
     }
 }

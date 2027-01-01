@@ -81,6 +81,8 @@ class RemoteSettings implements SettingsClient, OrgClient {
     private static final Map<Key<?>, List<String>> LIMITS = Map.of(
             Key.PIN_MAX_ATTEMPTS, List.of("1", "5"), // FR-UR-55: locked after 5 wrong tries
             Key.PIN_LOCK, List.of("PT1M", "P1D"),
+            Key.PIN_LOCKS_BEFORE_RESET, List.of("1", "5"),
+            Key.SESSION_MAX, List.of("P1D", "P180D"),
             Key.OTP_LENGTH, List.of("6", "8"),
             Key.OTP_TTL, List.of("PT1M", "PT15M"),
             Key.OTP_MAX_ATTEMPTS, List.of("1", "5"),

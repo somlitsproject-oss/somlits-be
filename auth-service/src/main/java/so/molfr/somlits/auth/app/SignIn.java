@@ -25,9 +25,6 @@ import so.molfr.somlits.settings.api.SettingsClient;
 /** SMS codes, PIN and sessions. Counters are committed before anything can fail. */
 @Service
 public class SignIn {
-    /** This many lockouts within a day block the PIN until it is set again by SMS code. */
-    private static final int LOCKS_BEFORE_RESET = 3;
-
     private static final Logger log = LoggerFactory.getLogger(SignIn.class);
     /** A renewal repeated this soon is taken as a lost reply, not a copied token. */
     private static final Duration RETRY_GRACE = Duration.ofSeconds(30);
@@ -45,12 +42,11 @@ public class SignIn {
     private final ObjectProvider<SmsSender> sms;
     private final TransactionTemplate tx;
     private final int maxCodesPerHour;
-    private final Duration sessionMax;
+    private final Accounts accounts;
 
     SignIn(JdbcClient db, Clock clock, SettingsClient settings, Secrets secrets, Tokens tokens, AuditClient audit,
            ObjectProvider<SmsSender> sms, TransactionTemplate tx,
-           @Value("${somlits.auth.max-codes-per-hour:5000}") int maxCodesPerHour,
-           @Value("${somlits.auth.session-max:P90D}") Duration sessionMax) {
+           @Value("${somlits.auth.max-codes-per-hour:5000}") int maxCodesPerHour, Accounts accounts) {
         this.db = db;
         this.clock = clock;
         this.settings = settings;
@@ -60,7 +56,7 @@ public class SignIn {
         this.sms = sms;
         this.tx = tx;
         this.maxCodesPerHour = maxCodesPerHour;
-        this.sessionMax = sessionMax;
+        this.accounts = accounts;
     }
 
     public static String phone(String phone) {
@@ -166,14 +162,70 @@ public class SignIn {
     }
 
     public Session login(String rawPhone, String pin) {
+        Account account = checkPin(phone(rawPhone), pin);
+        return tx.execute(status -> {
+            // Read again under a lock: a suspension may have arrived since the PIN was checked.
+            String state = lockAccount(account.id());
+            if (!"ACTIVE".equals(state)) denied(account);
+            requireActive(state);
+            audit.record(AuditEvent.of("SIGN_IN").actor(account.id(), null).record("ACCOUNT", account.id()).build());
+            return open(account.id(), UUID.randomUUID(), clock.instant());
+        });
+    }
+
+    /** The signed-in owner or keeper proves the PIN, then the new number by SMS code (FR-UR-66). */
+    public void changePhone(UUID accountId, String newPhone, String code, String pin) {
+        checkPin(pinAccountPhone(accountId), pin);
+        movePhone(accountId, newPhone, code);
+    }
+
+    /** For a field officer who has checked the person's identity at the office (FR-UR-73). */
+    public void changePhoneAfterIdentityCheck(UUID accountId, String newPhone, String code) {
+        pinAccountPhone(accountId);
+        movePhone(accountId, newPhone, code);
+    }
+
+    private String pinAccountPhone(UUID accountId) {
+        return db.sql("""
+                SELECT phone FROM auth.auth_account
+                WHERE account_id = ? AND kind <> 'STAFF' AND status = 'ACTIVE'""")
+                .param(accountId).query(String.class).optional()
+                .orElseThrow(() -> new ApiException("NOT_ALLOWED", 422, "This account has no phone to change"));
+    }
+
+    private void movePhone(UUID accountId, String rawPhone, String code) {
         String phone = phone(rawPhone);
+        verifyCode(phone, code);
+        tx.executeWithoutResult(status -> {
+            accounts.lockPhone(phone);
+            if (accounts.phoneTaken(phone, accountId)) {
+                throw new ApiException("PHONE_IN_USE", 422, "This phone already has an account");
+            }
+            requireActive(lockAccount(accountId));
+            Timestamp now = Timestamp.from(clock.instant());
+            db.sql("""
+                    INSERT INTO auth.account_history (account_id, phone, changed_by, changed_at)
+                    SELECT account_id, phone, ?, ? FROM auth.auth_account WHERE account_id = ?""")
+                    .params(accountId, now, accountId).update();
+            db.sql("UPDATE auth.auth_account SET phone = ? WHERE account_id = ?").params(phone, accountId).update();
+            db.sql("UPDATE auth.refresh_token SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL")
+                    .params(now, accountId).update();
+            db.sql("DELETE FROM auth.login_attempt WHERE phone = ?").param(phone).update();
+            audit.record(AuditEvent.of("PHONE_CHANGED").record("ACCOUNT", accountId).build());
+        });
+        accounts.forgetNow();
+    }
+
+    /** Counts the try, applies the locks and returns the account only if the PIN is right. */
+    private Account checkPin(String phone, String pin) {
         int max = settings.get(Key.PIN_MAX_ATTEMPTS);
         Instant now = clock.instant();
         record Attempt(int count, Timestamp lockedUntil, int locks) {}
         // Count first, in its own commit: a rollback or parallel guesses cannot skip the lock.
         Attempt attempt = db.sql("""
-                INSERT INTO auth.login_attempt AS a (phone, failed_count) VALUES (:phone, 1)
+                INSERT INTO auth.login_attempt AS a (phone, failed_count, updated_at) VALUES (:phone, 1, :now)
                 ON CONFLICT (phone) DO UPDATE SET
+                  updated_at = :now,
                   failed_count = CASE WHEN a.locked_until <= :now THEN 1 ELSE a.failed_count + 1 END,
                   locked_until = CASE WHEN a.locked_until <= :now THEN NULL
                                       WHEN a.failed_count + 1 >= :max THEN coalesce(a.locked_until, :until)
@@ -187,7 +239,7 @@ public class SignIn {
                 .param(phone)
                 .query((rs, i) -> new Account(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)))
                 .optional().orElse(null);
-        if (attempt.locks() >= LOCKS_BEFORE_RESET) {
+        if (attempt.locks() >= settings.get(Key.PIN_LOCKS_BEFORE_RESET)) {
             denied(account);
             throw new ApiException("PIN_RESET_REQUIRED", 429, "Too many wrong tries; set a new PIN by SMS code");
         }
@@ -207,14 +259,7 @@ public class SignIn {
         }
         db.sql("UPDATE auth.login_attempt SET failed_count = 0, locked_until = NULL WHERE phone = ?")
                 .param(phone).update();
-        return tx.execute(status -> {
-            // Read again under a lock: a suspension may have arrived since the PIN was checked.
-            String state = lockAccount(account.id());
-            if (!"ACTIVE".equals(state)) denied(account);
-            requireActive(state);
-            audit.record(AuditEvent.of("SIGN_IN").actor(account.id(), null).record("ACCOUNT", account.id()).build());
-            return open(account.id(), UUID.randomUUID(), clock.instant());
-        });
+        return account;
     }
 
     public Session refresh(String token) {
@@ -294,7 +339,7 @@ public class SignIn {
                 WHERE phone = :phone RETURNING lock_count""")
                 .param("phone", phone).param("now", Timestamp.from(now)).param("dayAgo", dayAgo)
                 .query(Integer.class).single();
-        if (locks >= LOCKS_BEFORE_RESET) {
+        if (locks >= settings.get(Key.PIN_LOCKS_BEFORE_RESET)) {
             log.warn("SECURITY: PIN blocked for account {}", account == null ? "unknown" : account.id());
         }
     }
@@ -307,14 +352,16 @@ public class SignIn {
 
     /** Held until the transaction ends. Returns the account's status as it is now. */
     private String lockAccount(UUID account) {
-        return db.sql("SELECT status FROM auth.auth_account WHERE account_id = ? FOR NO KEY UPDATE")
-                .param(account).query(String.class).single();
+        return db.sql("""
+                SELECT CASE WHEN status = 'ACTIVE' AND valid_until <= ? THEN 'ENDED' ELSE status END
+                FROM auth.auth_account WHERE account_id = ? FOR NO KEY UPDATE""")
+                .params(Timestamp.from(clock.instant()), account).query(String.class).single();
     }
 
     private Session open(UUID account, UUID session, Instant started) {
         String refresh = secrets.token();
         Instant expires = clock.instant().plus(settings.get(Key.REFRESH_TTL));
-        Instant end = started.plus(sessionMax);
+        Instant end = started.plus(settings.get(Key.SESSION_MAX));
         db.sql("""
                 INSERT INTO auth.refresh_token (token_hash, account_id, session_id, expires_at, session_started_at)
                 VALUES (?, ?, ?, ?, ?)""")
