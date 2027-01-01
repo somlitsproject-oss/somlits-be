@@ -225,7 +225,7 @@ class AuthTest extends ServiceTest {
     void ourOwnTokensNeverSpeakForStaffAccounts() throws Exception {
         var chief = admin();
         String forged = tokens.access(chief.id(), UUID.randomUUID(), Duration.ofMinutes(5));
-        assertEquals(403, call("GET", "/v1/me", forged, null).status());
+        assertEquals(401, call("GET", "/v1/me", forged, null).status());
         assertEquals(0, call("GET", "/internal/access?issuer=somlits&subject=" + chief.id(), null, null,
                 "X-Internal-Key", "local-only-internal-key-not-for-production").body().path("grants").size());
     }
@@ -422,7 +422,7 @@ class AuthTest extends ServiceTest {
         setPin("4821");
         String access = login(PHONE, "4821").body().path("accessToken").asText();
         assertEquals(204, call("POST", "/v1/auth/logout", access, null).status());
-        assertEquals(403, call("GET", "/v1/me", access, null).status());
+        assertEquals(401, call("GET", "/v1/me", access, null).status());
     }
 
     @Test @Req("FR-UR-106")

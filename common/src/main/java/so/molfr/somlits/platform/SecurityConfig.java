@@ -18,6 +18,7 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationProvider;
 import org.springframework.security.oauth2.server.resource.authentication.JwtIssuerAuthenticationManagerResolver;
 import org.springframework.security.web.SecurityFilterChain;
@@ -73,6 +74,10 @@ class SecurityConfig {
             // Entra's sub differs per application; oid is the id an administrator can look up.
             String subject = staff && jwt.getClaimAsString("oid") != null ? jwt.getClaimAsString("oid") : jwt.getSubject();
             Access access = mfa ? client.accessOf(jwt.getClaimAsString("iss"), subject, session) : Access.NONE;
+            // A session with no account behind it has ended: 401, so the app signs in again.
+            if (session != null && access.accountId() == null && access != Access.UNAVAILABLE) {
+                throw new InvalidBearerTokenException("This sign-in has ended");
+            }
             List<GrantedAuthority> authorities = new ArrayList<>();
             if (access.active()) {
                 authorities.add(new SimpleGrantedAuthority("ACTIVE"));

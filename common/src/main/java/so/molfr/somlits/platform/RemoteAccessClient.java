@@ -55,7 +55,7 @@ public class RemoteAccessClient implements AccessClient {
             return access;
         } catch (RestClientException e) {
             log.error("Auth service unreachable; refusing access", e);
-            return Access.NONE; // fail closed
+            return Access.UNAVAILABLE; // fail closed
         }
     }
 }

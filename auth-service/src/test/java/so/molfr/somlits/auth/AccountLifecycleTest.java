@@ -180,7 +180,7 @@ class AccountLifecycleTest extends ServiceTest {
                 Map.of("phone", "+252615550009", "code", code("+252615550009"), "pin", PIN)).code());
         assertEquals(204, call("POST", "/v1/me/phone", token,
                 Map.of("phone", NEW_PHONE, "code", code(NEW_PHONE), "pin", PIN)).status());
-        assertFalse(call("GET", "/v1/me", token, null).status() == 200);
+        assertEquals(401, call("GET", "/v1/me", token, null).status());
         assertEquals(401, login(PHONE).status());
         assertEquals(200, login(NEW_PHONE).status());
         assertEquals(1, count("SELECT count(*) FROM auth.account_history WHERE phone = ?", PHONE));
