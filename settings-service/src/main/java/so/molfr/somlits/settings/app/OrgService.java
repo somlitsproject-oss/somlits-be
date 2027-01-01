@@ -1,5 +1,7 @@
 package so.molfr.somlits.settings.app;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Map;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.util.List;
@@ -23,11 +25,13 @@ public class OrgService implements OrgClient {
     private final JdbcClient db;
     private final Clock clock;
     private final AuditClient audit;
+    private final ObjectMapper json;
 
-    OrgService(JdbcClient db, Clock clock, AuditClient audit) {
+    OrgService(JdbcClient db, Clock clock, AuditClient audit, ObjectMapper json) {
         this.db = db;
         this.clock = clock;
         this.audit = audit;
+        this.json = json;
     }
 
     @Override
@@ -54,6 +58,7 @@ public class OrgService implements OrgClient {
     @Transactional
     public void addUnits(List<OrgUnit> units) {
         for (OrgUnit u : units) {
+            if (u == null) throw new ApiException("BAD_VALUE", 422, "The list has an empty entry");
             String code = u.code() == null ? "" : u.code();
             boolean ok = u.name() != null && !u.name().isBlank() && u.level() != null && switch (u.level()) {
                 case "STATE" -> code.matches("[A-Z0-9]{1,6}") && u.parentCode() == null;
@@ -63,16 +68,28 @@ public class OrgService implements OrgClient {
                 default -> false;
             };
             if (!ok) throw new ApiException("BAD_VALUE", 422, "Refused org unit " + code + ": check name, level, code and parent");
-            db.sql("""
-                    INSERT INTO platform.org_unit (code, level, name, parent_code, active) VALUES (?, ?, ?, ?, true)
-                    ON CONFLICT (code) DO UPDATE SET name = excluded.name""")
+            String oldName = db.sql("SELECT name FROM platform.org_unit WHERE code = ?").param(code)
+                    .query(String.class).optional().orElse(null);
+            // Sending a unit again may only rename it: the code must not belong to a different unit.
+            int saved = db.sql("""
+                    INSERT INTO platform.org_unit AS o (code, level, name, parent_code, active) VALUES (?, ?, ?, ?, true)
+                    ON CONFLICT (code) DO UPDATE SET name = excluded.name
+                    WHERE o.level = excluded.level AND o.parent_code IS NOT DISTINCT FROM excluded.parent_code""")
                     .params(java.util.Arrays.asList(code, u.level(), u.name(), u.parentCode())).update();
-            audit.record(AuditEvent.of("ORG_UNIT_SAVED").record("ORG_UNIT", code).build());
+            if (saved == 0) throw new ApiException("BAD_VALUE", 422, "Code " + code + " already belongs to another unit");
+            audit.record(AuditEvent.of("ORG_UNIT_SAVED").record("ORG_UNIT", code)
+                    .change(oldName == null ? null : text(Map.of("name", oldName)), text(Map.of("name", u.name())))
+                    .build());
         }
     }
 
+    private String text(Map<String, String> values) {
+        return json.valueToTree(values).toString();
+    }
+
+    /** True when an open (active) unit of that level exists. */
     private boolean hasUnit(String code, String level) {
-        return code != null && db.sql("SELECT count(*) FROM platform.org_unit WHERE code = ? AND level = ?")
+        return code != null && db.sql("SELECT count(*) FROM platform.org_unit WHERE code = ? AND level = ? AND active")
                 .params(code, level).query(Long.class).single() == 1;
     }
 
@@ -91,13 +108,18 @@ public class OrgService implements OrgClient {
     @Transactional
     public UUID addOffice(String name, String level, String orgUnitCode, String contact) {
         boolean ministry = "MINISTRY".equals(level);
-        if (name == null || name.isBlank() || level == null || !ministry && !hasUnit(orgUnitCode, level)) {
+        if (name == null || name.isBlank() || level == null
+                || (ministry ? orgUnitCode != null : !hasUnit(orgUnitCode, level))) {
             throw new ApiException("BAD_VALUE", 422, "An office needs a name and an existing area of its level");
         }
         UUID id = UUID.randomUUID();
         db.sql("INSERT INTO platform.office (office_id, name, level, org_unit_code, contact, active) VALUES (?, ?, ?, ?, ?, true)")
                 .params(java.util.Arrays.asList(id, name, level, orgUnitCode, contact)).update();
-        audit.record(AuditEvent.of("OFFICE_REGISTERED").record("OFFICE", id).build());
+        var details = new java.util.LinkedHashMap<String, String>(); // never the contact: it may be a person's phone
+        details.put("name", name);
+        details.put("level", level);
+        details.put("orgUnitCode", orgUnitCode);
+        audit.record(AuditEvent.of("OFFICE_REGISTERED").record("OFFICE", id).change(null, text(details)).build());
         return id;
     }
 
@@ -105,10 +127,15 @@ public class OrgService implements OrgClient {
     @Transactional
     public void assignOffice(String districtCode, UUID officeId, String reason) {
         if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
-        boolean officeOk = db.sql("SELECT count(*) FROM platform.office WHERE office_id = ? AND active")
-                .param(officeId).query(Long.class).single() == 1;
-        if (!hasUnit(districtCode, "DISTRICT") || !officeOk) {
-            throw new ApiException("BAD_VALUE", 422, "Unknown district or office");
+        // FR-UR-02, FR-UR-03: a district office, or the district's own regional office as fallback.
+        // shortcut: any district office passes; the BRS says "neighbouring" but we hold no map of neighbours.
+        boolean officeOk = hasUnit(districtCode, "DISTRICT") && db.sql("""
+                SELECT count(*) FROM platform.office WHERE office_id = ? AND active
+                AND (level = 'DISTRICT' OR level = 'REGION' AND org_unit_code = ?)""")
+                .params(officeId, districtCode.substring(0, 2)).query(Long.class).single() == 1;
+        if (!officeOk) {
+            throw new ApiException("BAD_VALUE", 422,
+                    "Link an open district to a district office or to its own regional office");
         }
         String before = officeFor(districtCode).map(UUID::toString).orElse(null);
         Timestamp now = Timestamp.from(clock.instant());
@@ -118,6 +145,52 @@ public class OrgService implements OrgClient {
                 .params(districtCode, officeId, now).update();
         audit.record(AuditEvent.of("OFFICE_ASSIGNED").record("DISTRICT", districtCode).district(districtCode)
                 .change(before, officeId.toString()).reason(reason).build());
+    }
+
+    /** Closing keeps the row. An office that still serves a district cannot be closed. */
+    @Transactional
+    public void setOfficeActive(UUID officeId, boolean active, String reason) {
+        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        var office = offices().stream().filter(o -> o.officeId().equals(officeId)).findFirst()
+                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such office"));
+        if (!active && count("SELECT count(*) FROM platform.office_coverage WHERE office_id = ? AND valid_to IS NULL",
+                officeId) > 0) {
+            throw new ApiException("OFFICE_IN_USE", 409, "Link its districts to another office first");
+        }
+        if (active && office.orgUnitCode() != null && !hasUnit(office.orgUnitCode(), office.level())) {
+            throw new ApiException("BAD_VALUE", 422, "Its area is closed");
+        }
+        db.sql("UPDATE platform.office SET active = ? WHERE office_id = ?").params(active, officeId).update();
+        audit.record(AuditEvent.of("OFFICE_ACTIVE_CHANGED").record("OFFICE", officeId)
+                .change(text(Map.of("active", String.valueOf(office.active()))),
+                        text(Map.of("active", String.valueOf(active)))).reason(reason).build());
+    }
+
+    /** A unit with open units or offices under it cannot be closed; closing a district ends its office link. */
+    @Transactional
+    public void setUnitActive(String code, boolean active, String reason) {
+        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        var unit = units().stream().filter(u -> u.code().equals(code)).findFirst()
+                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such unit"));
+        if (!active) {
+            if (count("SELECT count(*) FROM platform.org_unit WHERE parent_code = ? AND active", code)
+                    + count("SELECT count(*) FROM platform.office WHERE org_unit_code = ? AND active", code) > 0) {
+                throw new ApiException("UNIT_IN_USE", 409, "Close the units and offices under it first");
+            }
+            db.sql("UPDATE platform.office_coverage SET valid_to = ? WHERE district_code = ? AND valid_to IS NULL")
+                    .params(Timestamp.from(clock.instant()), code).update();
+        } else if (unit.parentCode() != null
+                && count("SELECT count(*) FROM platform.org_unit WHERE code = ? AND active", unit.parentCode()) == 0) {
+            throw new ApiException("BAD_VALUE", 422, "Open the unit above it first");
+        }
+        db.sql("UPDATE platform.org_unit SET active = ? WHERE code = ?").params(active, code).update();
+        audit.record(AuditEvent.of("ORG_UNIT_ACTIVE_CHANGED").record("ORG_UNIT", code)
+                .change(text(Map.of("active", String.valueOf(unit.active()))),
+                        text(Map.of("active", String.valueOf(active)))).reason(reason).build());
+    }
+
+    private long count(String sql, Object param) {
+        return db.sql(sql).param(param).query(Long.class).single();
     }
 
     public List<String> uncoveredDistricts() {

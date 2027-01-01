@@ -1,5 +1,8 @@
 package so.molfr.somlits.settings.api;
 
+import java.util.HashMap;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -32,6 +35,8 @@ class SettingsController {
     record ItemRequest(String labelSo, String labelEn, String labelAr, Boolean active, String reason) {}
     record OfficeRequest(String name, String level, String orgUnitCode, String contact) {}
     record AssignRequest(UUID officeId, String reason) {}
+    record RemoveRequest(String scopeLevel, String scopeCode, String reason) {}
+    record ActiveRequest(Boolean active, String reason) {}
 
     private final SettingsService settings;
     private final OrgService org;
@@ -51,17 +56,32 @@ class SettingsController {
 
     /** If-Match is the version you read; 0 when the area has no value yet. */
     @PutMapping("/settings/{key}")
+    @PreAuthorize(NATIONAL_ADMIN) // MoLFR decides, even for one district's switch (FR-UR-06, FR-UR-76)
     SettingsService.Value change(@PathVariable String key, @RequestHeader("If-Match") int version,
                                  @RequestBody ChangeRequest body) {
-        Scope scope = scope(body);
-        Caller.require("R21", scope, org::stateOfRegion);
-        return settings.change(key, scope, body.value(), body.reason(), version, Caller.access().accountId());
+        return settings.change(key, scope(body.scopeLevel(), body.scopeCode()), body.value(), body.reason(), version,
+                Caller.access().accountId());
+    }
+
+    /** Takes a value away, so the wider area's value (or the default) applies again. */
+    @PostMapping("/settings/{key}/remove")
+    @PreAuthorize(NATIONAL_ADMIN)
+    void remove(@PathVariable String key, @RequestHeader("If-Match") int version, @RequestBody RemoveRequest body) {
+        settings.remove(key, scope(body.scopeLevel(), body.scopeCode()), body.reason(), version);
     }
 
     @GetMapping("/settings/{key}/history")
     @PreAuthorize("hasAnyRole('R21','R22')")
     List<SettingsService.History> history(@PathVariable String key) {
-        return settings.history(key);
+        // An area administrator sees what applies to their area: its own values and those above and below (FR-UR-93).
+        var grants = Caller.access().grants().stream()
+                .filter(g -> g.roleCode().equals("R21") || g.roleCode().equals("R22")).toList();
+        var states = new HashMap<String, Optional<String>>();
+        Function<String, Optional<String>> stateOf = region -> states.computeIfAbsent(region, org::stateOfRegion);
+        return settings.history(key).stream().filter(h -> {
+            var row = new Scope(ScopeLevel.valueOf(h.scopeLevel()), h.scopeCode());
+            return grants.stream().anyMatch(g -> g.scope().covers(row, stateOf) || row.covers(g.scope(), stateOf));
+        }).toList();
     }
 
     @GetMapping("/code-lists/{name}")
@@ -101,16 +121,33 @@ class SettingsController {
         org.assignOffice(district, body.officeId(), body.reason());
     }
 
+    @PutMapping("/offices/{officeId}/active")
+    @PreAuthorize(NATIONAL_ADMIN)
+    void officeActive(@PathVariable UUID officeId, @RequestBody ActiveRequest body) {
+        org.setOfficeActive(officeId, active(body.active()), body.reason());
+    }
+
+    @PutMapping("/org-units/{code}/active")
+    @PreAuthorize(NATIONAL_ADMIN)
+    void unitActive(@PathVariable String code, @RequestBody ActiveRequest body) {
+        org.setUnitActive(code, active(body.active()), body.reason());
+    }
+
     @GetMapping("/setup/coverage")
     @PreAuthorize("hasRole('R21')")
     Map<String, List<String>> coverage() {
         return Map.of("districtsWithoutOffice", org.uncoveredDistricts());
     }
 
-    private static Scope scope(ChangeRequest body) {
+    private static boolean active(Boolean active) {
+        if (active == null) throw new ApiException("BAD_VALUE", 422, "Say whether it is active");
+        return active;
+    }
+
+    private static Scope scope(String level, String code) {
         try {
-            return new Scope(ScopeLevel.valueOf(body.scopeLevel()),
-                    "NATIONAL".equals(body.scopeLevel()) ? "ALL" : java.util.Objects.requireNonNull(body.scopeCode()));
+            return new Scope(ScopeLevel.valueOf(level),
+                    "NATIONAL".equals(level) ? "ALL" : java.util.Objects.requireNonNull(code));
         } catch (RuntimeException e) {
             throw new ApiException("SCOPE_NOT_ALLOWED", 422, "Unknown or missing area");
         }

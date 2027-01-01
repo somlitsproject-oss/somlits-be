@@ -149,6 +149,11 @@ public class SettingsService implements SettingsClient {
         if (current != expectedVersion) throw conflict();
 
         Timestamp now = Timestamp.from(clock.instant());
+        // Counts on past removed values, so an old screen's version never matches a newer value.
+        int next = db.sql("""
+                SELECT coalesce(max(version), 0) + 1 FROM platform.setting_value
+                WHERE key = ? AND scope_level = ? AND scope_code = ?""")
+                .params(key, scope.level().name(), scope.code()).query(Integer.class).single();
         if (open != null && db.sql("UPDATE platform.setting_value SET valid_to = ? WHERE value_id = ? AND valid_to IS NULL")
                 .params(now, open.id()).update() == 0) {
             throw conflict();
@@ -158,7 +163,7 @@ public class SettingsService implements SettingsClient {
                     INSERT INTO platform.setting_value
                     (value_id, key, scope_level, scope_code, value, version, reason, changed_by, valid_from)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""")
-                    .params(UUID.randomUUID(), key, scope.level().name(), scope.code(), value, current + 1,
+                    .params(UUID.randomUUID(), key, scope.level().name(), scope.code(), value, next,
                             reason, by, now)
                     .update();
         } catch (DuplicateKeyException e) {
@@ -171,7 +176,30 @@ public class SettingsService implements SettingsClient {
                 .district(scope.level() == ScopeLevel.DISTRICT ? scope.code() : null)
                 .build());
         events.publishEvent(new SettingChanged(key, scope));
-        return new Value(scope.level().name(), scope.code(), value, current + 1);
+        return new Value(scope.level().name(), scope.code(), value, next);
+    }
+
+    @Transactional
+    public void remove(String key, Scope scope, String reason, int expectedVersion) {
+        definition(key);
+        if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
+        Value open = openValues(key).stream()
+                .filter(v -> v.scopeLevel().equals(scope.level().name()) && v.scopeCode().equals(scope.code()))
+                .findFirst().orElseThrow(() -> new ApiException("NOT_SET", 404, "No value is set for that area"));
+        if (open.version() != expectedVersion || db.sql("""
+                UPDATE platform.setting_value SET valid_to = ?
+                WHERE key = ? AND scope_level = ? AND scope_code = ? AND version = ? AND valid_to IS NULL""")
+                .params(Timestamp.from(clock.instant()), key, scope.level().name(), scope.code(), expectedVersion)
+                .update() == 0) {
+            throw conflict();
+        }
+        audit.record(AuditEvent.of("SETTING_REMOVED")
+                .record("SETTING", key + "@" + scope.level() + ":" + scope.code())
+                .change(open.value(), null)
+                .reason(reason)
+                .district(scope.level() == ScopeLevel.DISTRICT ? scope.code() : null)
+                .build());
+        events.publishEvent(new SettingChanged(key, scope));
     }
 
     private static ApiException conflict() {

@@ -1,5 +1,6 @@
 package so.molfr.somlits.settings.app;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Arrays;
 import java.util.List;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -15,12 +16,16 @@ public class CodeListService implements CodeListClient {
     private static final String SELECT =
             "SELECT code, label_so, label_en, label_ar, active, revision FROM platform.code_item WHERE list_name = ?";
 
+    private record Labels(String labelSo, String labelEn, String labelAr, boolean active) {}
+
     private final JdbcClient db;
     private final AuditClient audit;
+    private final ObjectMapper json;
 
-    CodeListService(JdbcClient db, AuditClient audit) {
+    CodeListService(JdbcClient db, AuditClient audit, ObjectMapper json) {
         this.db = db;
         this.audit = audit;
+        this.json = json;
     }
 
     @Override
@@ -52,6 +57,14 @@ public class CodeListService implements CodeListClient {
         if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
         // Writers queue here so revisions become visible in order and no tablet skips one.
         db.sql("SELECT pg_advisory_xact_lock(hashtext('platform.code_item'))").query((rs, i) -> 0).single();
+        // A new list comes with a migration, like a new setting: a mistyped name must not create one.
+        if (db.sql("SELECT count(*) FROM platform.code_item WHERE list_name = ?").param(listName)
+                .query(Long.class).single() == 0) {
+            throw new ApiException("UNKNOWN_LIST", 404, "No such list: " + listName);
+        }
+        String before = query(SELECT + " AND code = ?", listName, code).stream().findFirst()
+                .map(i -> json.valueToTree(new Labels(i.labelSo(), i.labelEn(), i.labelAr(), i.active())).toString())
+                .orElse(null);
         db.sql("""
                 INSERT INTO platform.code_item (list_name, code, label_so, label_en, label_ar, active, revision)
                 VALUES (?, ?, ?, ?, ?, ?, nextval('platform.code_revision'))
@@ -60,6 +73,6 @@ public class CodeListService implements CodeListClient {
                   revision = excluded.revision""")
                 .params(Arrays.asList(listName, code, so, en, ar, active)).update();
         audit.record(AuditEvent.of("CODE_ITEM_SAVED").record("CODE_ITEM", listName + ":" + code)
-                .change(null, "{\"active\":" + active + "}").reason(reason).build());
+                .change(before, json.valueToTree(new Labels(so, en, ar, active)).toString()).reason(reason).build());
     }
 }

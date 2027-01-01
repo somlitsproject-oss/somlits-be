@@ -1,5 +1,6 @@
 package so.molfr.somlits.settings.api;
 
+import so.molfr.somlits.common.ApiException;
 import java.util.HashMap;
 import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,6 +22,9 @@ class InternalSettingsController {
 
     @GetMapping("/internal/settings/{key}")
     Map<String, String> value(@PathVariable String key, @RequestParam(required = false) String district) {
+        if (district != null && !district.matches("\\d{4}")) {
+            throw new ApiException("BAD_VALUE", 422, "A district code has four digits");
+        }
         return Map.of("value", settings.raw(key, district));
     }
 

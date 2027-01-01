@@ -108,8 +108,8 @@ class SettingsTest extends ServiceTest {
         assertEquals(5, settings.get(Key.PIN_MAX_ATTEMPTS));
         assertEquals(200, put(t, pin, 0, "NATIONAL", "ALL", "4").status());
         assertEquals(4, settings.get(Key.PIN_MAX_ATTEMPTS));
-        assertEquals("VERSION_CONFLICT", put(t, pin, 0, "NATIONAL", "ALL", "6").code());
-        var both = parallel(2, i -> () -> put(t, pin, 1, "NATIONAL", "ALL", "7").status());
+        assertEquals("VERSION_CONFLICT", put(t, pin, 0, "NATIONAL", "ALL", "3").code());
+        var both = parallel(2, i -> () -> put(t, pin, 1, "NATIONAL", "ALL", "5").status());
         assertEquals(List.of(200, 409), both.stream().sorted().toList());
         var history = call("GET", "/v1/settings/" + pin + "/history", t, null).body();
         assertEquals(2, history.size());
@@ -148,5 +148,189 @@ class SettingsTest extends ServiceTest {
         assertEquals(1, changes.size());
         assertEquals("BAD_VALUE", call("PUT", "/v1/code-lists/species/items/X", t,
                 Map.of("labelEn", "only english", "reason", "test")).code());
+    }
+
+    @Test @Req({"FR-UR-55", "FR-UR-09"})
+    void refusesAttemptLimitsThatAuthWouldIgnore() throws Exception {
+        String t = admin().token();
+        for (String key : List.of("auth.pin.max-attempts", "auth.otp.max-attempts")) {
+            assertEquals("BAD_VALUE", put(t, key, 0, "NATIONAL", "ALL", "6").code(), key);
+            assertEquals(200, put(t, key, 0, "NATIONAL", "ALL", "5").status(), key);
+        }
+    }
+
+    @Test @Req("FR-UR-01")
+    void aCodeAlreadyUsedByAnotherUnitIsRefused() throws Exception {
+        String t = admin().token();
+        var state = Map.of("code", "33", "level", "STATE", "name", "Kept");
+        assertEquals(201, call("POST", "/v1/org-units", t, List.of(state)).status());
+        var region = Map.of("code", "33", "level", "REGION", "name", "Bay", "parentCode", "S1");
+        assertEquals("BAD_VALUE", call("POST", "/v1/org-units", t, List.of(region)).code());
+        assertEquals(1, count("SELECT count(*) FROM platform.org_unit WHERE code = '33' AND level = 'STATE' AND name = 'Kept'"));
+        var renamed = Map.of("code", "33", "level", "STATE", "name", "Renamed");
+        assertEquals(201, call("POST", "/v1/org-units", t, List.of(renamed)).status());
+    }
+
+    @Test @Req({"FR-UR-06", "FR-UR-76"})
+    void onlyTheNationalAdministratorChangesSwitches() throws Exception {
+        String regional = staff("R21", region("07")).token();
+        for (String key : List.of(SELF, "approval.A1.required")) {
+            assertEquals(403, put(regional, key, 0, "REGION", "07", "false").status(), key);
+            assertEquals(403, put(regional, key, 0, "DISTRICT", "0703", "false").status(), key);
+            assertEquals(200, put(admin().token(), key, 0, "DISTRICT", "0703", "false").status(), key);
+        }
+    }
+
+    @Test @Req("NFR-31")
+    void aRefusalIsAuditedEvenWithAPhoneNumberInTheAddress() throws Exception {
+        String outbox = "SELECT count(*) FROM outbox.audit_outbox";
+        long before = count(outbox);
+        var body = Map.of("labelSo", "a", "labelEn", "b", "reason", "test");
+        var reply = call("PUT", "/v1/code-lists/+252612345678/items/x", staff(null, null).token(), body);
+        assertEquals(403, reply.status());
+        assertEquals(before + 1, count(outbox));
+        assertEquals(0, count(outbox + " WHERE payload::text LIKE '%612345678%'"));
+    }
+
+    private static final String KEY_HEADER = "local-only-internal-key-not-for-production";
+
+    private String office(String token, String level, String unit) throws Exception {
+        var body = new java.util.HashMap<String, String>();
+        body.put("name", level + " office");
+        body.put("level", level);
+        body.put("orgUnitCode", unit);
+        return call("POST", "/v1/offices", token, body).body().path("officeId").asText();
+    }
+
+    private Reply link(String token, String district, String officeId) throws Exception {
+        return call("PUT", "/v1/org-units/" + district + "/office", token, Map.of("officeId", officeId, "reason", "test"));
+    }
+
+    private Reply active(String token, String url, boolean active) throws Exception {
+        return call("PUT", url + "/active", token, Map.of("active", active, "reason", "test"));
+    }
+
+    private Reply remove(String token, String key, int version, String level, String code) throws Exception {
+        return call("POST", "/v1/settings/" + key + "/remove", token,
+                Map.of("scopeLevel", level, "scopeCode", code, "reason", "test"), "If-Match", String.valueOf(version));
+    }
+
+    private long audited(String first, String second) {
+        return count("SELECT count(*) FROM outbox.audit_outbox WHERE payload::text LIKE '%" + first
+                + "%' AND payload::text LIKE '%" + second + "%'");
+    }
+
+    @Test @Req("NFR-31")
+    void badInputIsRefusedNotAServerError() throws Exception {
+        String t = admin().token();
+        var ministry = Map.of("name", "M", "level", "MINISTRY", "orgUnitCode", "zz");
+        assertEquals("BAD_VALUE", call("POST", "/v1/offices", t, ministry).code());
+        assertEquals("BAD_VALUE", call("POST", "/v1/org-units", t, java.util.Arrays.asList((Object) null)).code());
+        assertEquals(422, call("GET", "/internal/settings/" + SELF + "?district=x", null, null, "X-Internal-Key", KEY_HEADER).status());
+    }
+
+    @Test @Req("FR-UR-93")
+    void anAreaAdministratorSeesOnlyHistoryThatConcernsTheirArea() throws Exception {
+        String t = admin().token();
+        String key = "approval.A1.required";
+        put(t, key, 0, "NATIONAL", "ALL", "true");
+        put(t, key, 0, "REGION", "07", "true");
+        put(t, key, 0, "DISTRICT", "0703", "true");
+        put(t, key, 0, "REGION", "22", "true");
+        put(t, key, 0, "DISTRICT", "2201", "true");
+        String url = "/v1/settings/" + key + "/history";
+        var seen = new java.util.TreeSet<String>();
+        call("GET", url, staff("R21", region("07")).token(), null).body().forEach(h -> seen.add(h.path("scopeCode").asText()));
+        assertEquals(java.util.Set.of("ALL", "07", "0703"), seen);
+        assertEquals(5, call("GET", url, t, null).body().size());
+    }
+
+    @Test @Req("BR-DST-04")
+    void aMistypedListIsRefusedAndAuditKeepsOldAndNewText() throws Exception {
+        String t = admin().token();
+        var old = Map.of("labelSo", "OldLabelSo", "labelEn", "Goat", "reason", "test");
+        var renamed = Map.of("labelSo", "NewLabelSo", "labelEn", "Goat", "reason", "test");
+        assertEquals(404, call("PUT", "/v1/code-lists/specis/items/GOAT", t, old).status());
+        call("PUT", "/v1/code-lists/species/items/DONKEY", t, old);
+        call("PUT", "/v1/code-lists/species/items/DONKEY", t, renamed);
+        assertEquals(1, audited("OldLabelSo", "NewLabelSo"));
+        var unit = Map.of("code", "S1", "level", "STATE", "name", "Renamed State");
+        call("POST", "/v1/org-units", t, List.of(unit));
+        assertEquals(1, audited("Test State", "Renamed State"));
+    }
+
+    @Test @Req("FR-UR-03")
+    void aDistrictIsCoveredByADistrictOfficeOrItsOwnRegionalOffice() throws Exception {
+        String t = admin().token();
+        assertEquals("BAD_VALUE", link(t, "2202", office(t, "REGION", "07")).code());
+        assertEquals("BAD_VALUE", link(t, "2202", office(t, "MINISTRY", null)).code());
+        assertEquals("BAD_VALUE", link(t, "2202", office(t, "STATE", "S1")).code());
+        assertEquals(200, link(t, "2202", office(t, "REGION", "22")).status());
+        assertEquals(200, link(t, "2202", office(t, "DISTRICT", "0703")).status());
+    }
+
+    @Test @Req({"FR-UR-09", "NFR-31"})
+    void anOverrideCanBeRemoved() throws Exception {
+        String t = admin().token();
+        put(t, SELF, 0, "NATIONAL", "ALL", "false");
+        put(t, SELF, 0, "DISTRICT", "2201", "true");
+        assertTrue(self("2201"));
+        assertEquals(403, remove(staff("R21", region("22")).token(), SELF, 1, "DISTRICT", "2201").status());
+        assertEquals(409, remove(t, SELF, 9, "DISTRICT", "2201").status());
+        assertEquals(200, remove(t, SELF, 1, "DISTRICT", "2201").status());
+        assertFalse(self("2201"));
+        assertEquals(404, remove(t, SELF, 0, "DISTRICT", "2201").status());
+        // the version keeps counting, so a screen opened before the removal cannot overwrite the new value
+        assertEquals(2, put(t, SELF, 0, "DISTRICT", "2201", "true").body().path("version").asInt());
+    }
+
+    @Test @Req({"FR-UR-01", "FR-UR-02"})
+    void officesAndUnitsCanBeDeactivatedAndBroughtBack() throws Exception {
+        String t = admin().token();
+        String first = office(t, "REGION", "07");
+        String second = office(t, "REGION", "07");
+        link(t, "0703", first);
+        assertEquals("OFFICE_IN_USE", active(t, "/v1/offices/" + first, false).code());
+        link(t, "0703", second);
+        assertEquals(200, active(t, "/v1/offices/" + first, false).status());
+        assertEquals("BAD_VALUE", link(t, "0703", first).code());
+        assertEquals(200, active(t, "/v1/offices/" + first, true).status());
+
+        assertEquals("UNIT_IN_USE", active(t, "/v1/org-units/07", false).code());
+        assertEquals(200, active(t, "/v1/org-units/0703", false).status());
+        assertTrue(org.officeFor("0703").isEmpty());
+        assertFalse(call("GET", "/v1/setup/coverage", t, null).body().toString().contains("0703"));
+        assertEquals("SCOPE_NOT_ALLOWED", put(t, SELF, 0, "DISTRICT", "0703", "false").code());
+        assertEquals("UNIT_IN_USE", active(t, "/v1/org-units/07", false).code()); // its offices are still open
+        active(t, "/v1/offices/" + first, false);
+        active(t, "/v1/offices/" + second, false);
+        assertEquals(200, active(t, "/v1/org-units/07", false).status());
+        assertEquals("BAD_VALUE", active(t, "/v1/org-units/0703", true).code()); // parent is closed
+        assertEquals(200, active(t, "/v1/org-units/07", true).status());
+        assertEquals(200, active(t, "/v1/org-units/0703", true).status());
+    }
+
+    @Test @Req("NFR-31")
+    void aPhoneOrIdNumberInAReasonIsRefused() throws Exception {
+        String t = admin().token();
+        String key = "auth.otp.length";
+        for (String reason : List.of("call 0612345678", "ID 19850012345 asked", "ring 061 234 5678")) {
+            var body = Map.of("scopeLevel", "NATIONAL", "value", "7", "reason", reason);
+            assertEquals("PERSONAL_DATA", call("PUT", "/v1/settings/" + key, t, body, "If-Match", "0").code(), reason);
+        }
+        assertEquals(0, count("SELECT count(*) FROM platform.setting_value"));
+        var fine = Map.of("scopeLevel", "NATIONAL", "value", "7", "reason", "tag 706000000000001 lost since 2027-01-01");
+        assertEquals(200, call("PUT", "/v1/settings/" + key, t, fine, "If-Match", "0").status());
+    }
+
+    @Test @Req({"FR-UR-09", "FR-UR-57", "FR-UR-102"})
+    void targetDaysAndMatchCutOffsAreSettings() throws Exception {
+        var expected = Map.of("approval.A1.sla-days", "3", "approval.A2.sla-days", "5", "approval.A3.sla-days", "2",
+                "approval.A4.sla-days", "5", "match.cutoff.case", "70", "match.cutoff.warning", "50");
+        for (var e : expected.entrySet()) {
+            var reply = call("GET", "/internal/settings/" + e.getKey(), null, null, "X-Internal-Key", KEY_HEADER);
+            assertEquals(e.getValue(), reply.body().path("value").asText(), e.getKey());
+        }
+        assertEquals("BAD_VALUE", put(admin().token(), "match.cutoff.case", 0, "NATIONAL", "ALL", "101").code());
     }
 }
