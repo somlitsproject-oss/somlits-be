@@ -3,7 +3,9 @@ package so.molfr.somlits.audit.svc.app;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -54,6 +56,23 @@ public class AuditWriter implements AuditSink {
                 .update();
         db.sql("INSERT INTO audit.audit_pending (event_no, entry_id, occurred_at) VALUES (?, ?, ?)")
                 .params(eventNo, e.entryId(), Timestamp.from(e.occurredAt())).update();
+    }
+
+    /** One commit for the whole batch. Returns the ids that were not taken. */
+    @Transactional
+    public List<UUID> saveAll(List<AuditEvent> events) {
+        var rejected = new ArrayList<UUID>();
+        for (AuditEvent e : events) {
+            try {
+                save(e); // refusals are thrown before anything is written
+            } catch (ApiException refusal) {
+                if (e.entryId() != null) {
+                    refused(e.entryId(), refusal.getMessage());
+                    rejected.add(e.entryId());
+                }
+            }
+        }
+        return rejected;
     }
 
     /** Only the id and the reason: the refused content may be personal data. */

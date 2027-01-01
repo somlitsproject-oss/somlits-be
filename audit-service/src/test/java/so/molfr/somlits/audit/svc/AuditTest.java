@@ -123,7 +123,7 @@ class AuditTest extends ServiceTest {
     private void clear() {
         admin.execute("""
                 SET session_replication_role = replica;
-                TRUNCATE audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain;
+                TRUNCATE audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain, audit.audit_check;
                 SET session_replication_role = origin;""");
     }
 
@@ -288,4 +288,83 @@ class AuditTest extends ServiceTest {
         assertEquals(204, call("POST", "/internal/audit", null, sent, "X-Internal-Key", key).status());
         assertTrue(chain.warnings().stream().noneMatch(w -> w.contains("refused")));
     }
+
+    private Map<String, Object> delivered(UUID id, String newValue) {
+        var e = new java.util.LinkedHashMap<String, Object>(Map.of("entryId", id.toString(),
+                "occurredAt", clock.instant().toString(), "action", "BATCH", "outcome", "SUCCESS",
+                "actorLabel", "SYSTEM", "channel", "SYSTEM", "correlationId", "c-4"));
+        if (newValue != null) e.put("newValue", newValue);
+        return e;
+    }
+
+    @Test @Req({"FR-UR-105", "NFR-16"})
+    void aBatchIsTakenAndOnlyTheBadEntryIsRefused() throws Exception {
+        UUID bad = UUID.randomUUID();
+        var batch = java.util.List.of(delivered(UUID.randomUUID(), null),
+                delivered(bad, "{\"phone\":\"+252610000001\"}"), delivered(UUID.randomUUID(), null));
+        var reply = call("POST", "/internal/audit/batch", null, batch,
+                "X-Internal-Key", "local-only-internal-key-not-for-production");
+        assertEquals(200, reply.status());
+        assertEquals(1, reply.body().path("refused").size());
+        assertEquals(bad.toString(), reply.body().path("refused").get(0).asText());
+        assertEquals(2, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'BATCH'"));
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("1 entries were refused")));
+        assertEquals(401, call("POST", "/internal/audit/batch", null, batch).status());
+    }
+
+    @Test @Req("NFR-16")
+    void sealingCatchesUpWithABacklogInOneRun() {
+        clear();
+        admin.execute("""
+                WITH e AS (INSERT INTO audit.audit_entry (entry_id, event_no, occurred_at, action, outcome, actor_label,
+                    channel, correlation_id)
+                  SELECT gen_random_uuid(), nextval('audit.event_no'), now(), 'LOAD', 'SUCCESS', 'load', 'SYSTEM', 'x'
+                  FROM generate_series(1, 12000) RETURNING event_no, entry_id, occurred_at)
+                INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e""");
+        assertEquals(12000, chain.seal());
+        assertTrue(chain.verify().ok());
+    }
+
+    @Test @Req("NFR-16")
+    void monthlyStorageIsCreatedAheadByTheService() {
+        app.queryForObject("SELECT audit.ensure_partitions(DATE '2029-06-01')", Integer.class);
+        assertEquals(0, app.queryForObject("SELECT audit.ensure_partitions(DATE '2029-06-01')", Integer.class));
+        audit.record(AuditEvent.of("TEST").occurredAt(Instant.parse("2029-05-15T00:00:00Z")).record("THING", "y").build());
+        assertEquals(0, count("SELECT count(*) FROM audit.audit_entry_default"));
+        // a month that already has rows in the spare partition is left out, without failing the job
+        audit.record(AuditEvent.of("TEST").occurredAt(Instant.parse("2029-08-10T00:00:00Z")).record("THING", "z").build());
+        app.queryForObject("SELECT audit.ensure_partitions(DATE '2029-09-01')", Integer.class);
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_entry_default"));
+        assertThrows(DataAccessException.class,
+                () -> app.queryForObject("SELECT audit.ensure_partitions(DATE '2999-01-01')", Integer.class));
+        tamper("DELETE FROM audit.audit_entry_default", "DELETE FROM audit.audit_pending");
+    }
+
+    private void addAndSeal(String record) {
+        audit.record(event(record));
+        chain.seal();
+    }
+
+    private void edit(int chainNo) {
+        tamper("UPDATE audit.audit_entry SET old_value = 'edited' WHERE entry_id = "
+                + "(SELECT entry_id FROM audit.audit_chain WHERE chain_no = " + chainNo + ")");
+    }
+
+    @Test @Req({"NFR-13", "NFR-16"})
+    void theNightlyCheckLooksAtNewRowsAndTheWeeklyOneAtAll() {
+        sealedTrail();
+        addAndSeal("two");
+        edit(1);
+        var nightly = chain.verifyRecent();
+        assertTrue(nightly.ok(), nightly.problem());
+        assertEquals(2, nightly.checkedThrough());
+        assertFalse(chain.verify().ok());
+        assertFalse(chain.verifyRecent().ok()); // once something failed, every check is a full one again
+
+        sealedTrail();
+        addAndSeal("two");
+        edit(2);
+        assertFalse(chain.verifyRecent().ok());
+    }
 }
+

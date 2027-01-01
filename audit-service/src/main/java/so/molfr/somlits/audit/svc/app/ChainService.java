@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,10 +18,13 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import so.molfr.somlits.audit.svc.domain.ChainHash;
 
 /** Seals saved entries into the hash chain, anchors the tail and checks the chain. */
@@ -28,6 +32,7 @@ import so.molfr.somlits.audit.svc.domain.ChainHash;
 public class ChainService {
     private static final Logger log = LoggerFactory.getLogger(ChainService.class);
     private static final int BATCH = 5000;
+    private static final int ROUNDS = 40; // so one run cannot hold the scheduler for ever
 
     // Every column as text, so the check rebuilds exactly the bytes that were sealed.
     private static final String COLUMNS = """
@@ -43,24 +48,37 @@ public class ChainService {
                        List<String> fields) {}
 
     private final JdbcClient db;
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate tx;
     private final Clock clock;
     private final Path anchorFile;
     private final byte[] key;
 
-    ChainService(JdbcClient db, Clock clock,
+    ChainService(JdbcClient db, JdbcTemplate jdbc, PlatformTransactionManager transactions, Clock clock,
                  @Value("${somlits.audit.anchor-file:audit-anchor.log}") Path anchorFile,
                  @Value("${somlits.audit.chain-key}") String chainKey) {
         if (chainKey.length() < 32) throw new IllegalStateException("somlits.audit.chain-key needs 32 characters");
         this.key = chainKey.getBytes(StandardCharsets.UTF_8);
         this.db = db;
+        this.jdbc = jdbc;
+        this.tx = new TransactionTemplate(transactions);
         this.clock = clock;
         this.anchorFile = anchorFile;
     }
 
     /** One sealer at a time, even with several copies of the app. Returns how many entries were chained. */
     @Scheduled(fixedDelayString = "${somlits.audit.seal-delay:PT5S}", initialDelayString = "${somlits.audit.seal-delay:PT5S}")
-    @Transactional
     public int seal() {
+        int total = 0;
+        for (int round = 0; round < ROUNDS; round++) {
+            int sealed = tx.execute(status -> sealBatch());
+            total += sealed;
+            if (sealed < BATCH) break;
+        }
+        return total;
+    }
+
+    private int sealBatch() {
         boolean mine = db.sql("SELECT pg_try_advisory_xact_lock(hashtext('audit.seal'))")
                 .query(Boolean.class).single();
         if (!mine) return 0;
@@ -79,17 +97,20 @@ public class ChainService {
                 .optional().orElse(new Tail(0, new byte[32]));
         long chainNo = tail.chainNo();
         byte[] previous = tail.hash();
+        var links = new ArrayList<Object[]>(pending.size());
+        var done = new ArrayList<Object[]>(pending.size());
+        Timestamp now = Timestamp.from(clock.instant());
         for (Row row : pending) {
             byte[] hash = ChainHash.of(key, previous, row.fields());
-            db.sql("""
-                    INSERT INTO audit.audit_chain (chain_no, entry_id, occurred_at, version, prev_hash, hash, sealed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""")
-                    .params(++chainNo, row.entryId(), Timestamp.from(row.occurredAt()), ChainHash.VERSION, previous,
-                            hash, Timestamp.from(clock.instant()))
-                    .update();
-            db.sql("DELETE FROM audit.audit_pending WHERE event_no = ?").param(row.chainNo()).update();
+            links.add(new Object[] {++chainNo, row.entryId(), Timestamp.from(row.occurredAt()), ChainHash.VERSION,
+                    previous, hash, now});
+            done.add(new Object[] {row.chainNo()}); // here the row's number is its event_no
             previous = hash;
         }
+        jdbc.batchUpdate("""
+                INSERT INTO audit.audit_chain (chain_no, entry_id, occurred_at, version, prev_hash, hash, sealed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""", links);
+        jdbc.batchUpdate("DELETE FROM audit.audit_pending WHERE event_no = ?", done);
         return pending.size();
     }
 
@@ -121,11 +142,23 @@ public class ChainService {
                 });
     }
 
-    @Scheduled(cron = "0 0 1 * * *")
+    @Scheduled(cron = "0 0 1 * * SUN")
     public Check verify() {
+        return run(0, null);
+    }
+
+    /** Weeknights: only rows added since the last good check, and loose entries dated in the last week. */
+    @Scheduled(cron = "0 0 1 * * MON-SAT")
+    public Check verifyRecent() {
+        Check last = lastCheck();
+        if (last == null || !last.ok()) return verify(); // a failure stays shown until a full check passes
+        return run(last.checkedThrough(), clock.instant().minus(Duration.ofDays(7)));
+    }
+
+    private Check run(long from, Instant looseSince) {
         Check result;
         try {
-            result = check();
+            result = check(from, looseSince);
         } catch (RuntimeException e) {
             log.error("The audit chain check could not run", e);
             result = broken(0, null, "The check could not run: " + e.getClass().getSimpleName());
@@ -138,9 +171,15 @@ public class ChainService {
         return result;
     }
 
-    private Check check() {
-        long last = 0;
+    private Check check(long from, Instant looseSince) {
+        long last = from;
         byte[] previous = new byte[32];
+        if (from > 0) {
+            var start = db.sql("SELECT hash FROM audit.audit_chain WHERE chain_no = ?").param(from)
+                    .query((rs, i) -> rs.getBytes(1)).optional();
+            if (start.isEmpty()) return broken(0, from, "A chain row is missing");
+            previous = start.get();
+        }
         while (true) {
             var rows = db.sql("SELECT c.chain_no, c.prev_hash, c.hash, " + COLUMNS + " " + """
                      FROM audit.audit_chain c
@@ -190,7 +229,10 @@ public class ChainService {
                 WHERE NOT EXISTS (SELECT 1 FROM audit.audit_chain c
                                   WHERE c.entry_id = e.entry_id AND c.occurred_at = e.occurred_at)
                   AND NOT EXISTS (SELECT 1 FROM audit.audit_pending p
-                                  WHERE p.entry_id = e.entry_id AND p.occurred_at = e.occurred_at)""")
+                                  WHERE p.entry_id = e.entry_id AND p.occurred_at = e.occurred_at)
+                  AND (?::timestamptz IS NULL OR e.occurred_at >= ?::timestamptz)""")
+                .params(Arrays.asList(looseSince == null ? null : Timestamp.from(looseSince),
+                        looseSince == null ? null : Timestamp.from(looseSince)))
                 .query(Long.class).single();
         if (outside > 0) {
             return broken(last, null, outside + " entries are outside the chain: "
