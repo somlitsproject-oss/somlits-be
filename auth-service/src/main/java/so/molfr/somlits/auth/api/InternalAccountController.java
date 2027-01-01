@@ -44,7 +44,7 @@ class InternalAccountController {
         if (body.personRef() == null || body.kind() == null || body.kind() == AccountKind.STAFF) {
             throw new ApiException("BAD_VALUE", 422, "Give personRef, phone and kind OWNER or KEEPER");
         }
-        var found = accounts.findOrCreatePinAccount(body.personRef(), body.phone(), body.kind());
+        Accounts.Found found = accounts.findOrCreatePinAccount(body.personRef(), body.phone(), body.kind());
         return ResponseEntity.status(found.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .body(new AccountResponse(found.accountId()));
     }
@@ -57,7 +57,7 @@ class InternalAccountController {
         if (body.scopeLevel() == null || body.scopeCode() == null) {
             throw new ApiException("BAD_VALUE", 422, "Give the area of the role");
         }
-        var scope = new Scope(body.scopeLevel(), body.scopeCode());
+        Scope scope = new Scope(body.scopeLevel(), body.scopeCode());
         return Map.of("assignmentId", accounts.grantRegistryRole(id, body.roleCode(), scope));
     }
 

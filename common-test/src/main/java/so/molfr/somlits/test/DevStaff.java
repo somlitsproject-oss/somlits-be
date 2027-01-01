@@ -28,7 +28,7 @@ public final class DevStaff {
     private DevStaff() {}
 
     public static StaffIssuer issuer(Clock clock) {
-        var decoder = NimbusJwtDecoder.withSecretKey(KEY).macAlgorithm(MacAlgorithm.HS256).build();
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(KEY).macAlgorithm(MacAlgorithm.HS256).build();
         decoder.setJwtValidator(OwnTokens.validator(ISSUER, OwnTokens.AUDIENCE, clock));
         return new StaffIssuer(ISSUER, decoder);
     }
@@ -39,7 +39,7 @@ public final class DevStaff {
 
     public static String token(String issuer, String audience, String subject, Instant now, boolean mfa,
                                Duration life) {
-        var claims = JwtClaimsSet.builder().issuer(issuer).audience(List.of(audience)).subject(subject)
+        JwtClaimsSet claims = JwtClaimsSet.builder().issuer(issuer).audience(List.of(audience)).subject(subject)
                 .issuedAt(now).expiresAt(now.plus(life))
                 .claim("amr", mfa ? List.of("pwd", "mfa") : List.of("pwd")).build();
         return new NimbusJwtEncoder(new ImmutableSecret<>(KEY))

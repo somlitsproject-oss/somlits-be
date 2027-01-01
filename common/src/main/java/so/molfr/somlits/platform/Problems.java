@@ -21,7 +21,7 @@ class Problems {
     }
 
     static ProblemDetail detail(int status, String code, String detail) {
-        var p = ProblemDetail.forStatusAndDetail(org.springframework.http.HttpStatusCode.valueOf(status), detail);
+        ProblemDetail p = ProblemDetail.forStatusAndDetail(org.springframework.http.HttpStatusCode.valueOf(status), detail);
         p.setProperty("code", code);
         return p;
     }

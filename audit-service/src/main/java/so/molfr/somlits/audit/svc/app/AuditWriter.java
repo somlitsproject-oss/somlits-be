@@ -76,7 +76,7 @@ public class AuditWriter implements AuditSink {
     /** One commit for the whole batch. Returns the ids that were not taken. */
     @Transactional
     public List<UUID> saveAll(List<AuditEvent> events) {
-        var rejected = new ArrayList<UUID>();
+        List<UUID> rejected = new ArrayList<>();
         for (AuditEvent e : events) {
             try {
                 save(e); // refusals are thrown before anything is written

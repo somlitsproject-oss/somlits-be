@@ -58,8 +58,9 @@ class RemoteSettings implements SettingsClient, OrgClient {
 
     @Override
     public Optional<UUID> officeFor(String districtCode) {
-        return Optional.ofNullable(read("/internal/districts/" + districtCode + "/office", "office", null))
-                .map(UUID::fromString);
+        String office = read("/internal/districts/" + districtCode + "/office", "office", null);
+        if (office == null) return Optional.empty();
+        return Optional.of(UUID.fromString(office));
     }
 
     private String read(String path, String field, String fallback) {

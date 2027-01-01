@@ -1,6 +1,7 @@
 package so.molfr.somlits.auth.api;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -10,6 +11,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import so.molfr.somlits.auth.app.SignIn;
 import so.molfr.somlits.security.Caller;
+import so.molfr.somlits.security.CallerToken;
 
 @RestController
 @RequestMapping("/v1/auth")
@@ -54,7 +56,9 @@ class AuthController {
     @PostMapping("/logout")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void logout() {
-        String session = Caller.token().map(t -> t.getToken().getClaimAsString("sid")).orElse(null);
+        String session = null;
+        Optional<CallerToken> token = Caller.token();
+        if (token.isPresent()) session = token.get().getToken().getClaimAsString("sid");
         // Staff sessions belong to Entra ID; there is nothing to end here.
         if (session != null) signIn.logout(Caller.access().accountId(), UUID.fromString(session));
     }

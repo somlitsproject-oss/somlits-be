@@ -3,8 +3,8 @@ package so.molfr.somlits.platform;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
+import java.util.StringJoiner;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -74,16 +74,18 @@ public class AuditOutbox implements AuditSink {
     }
 
     private Round sendBatch() {
-        var waiting = db.sql("""
+        List<Waiting> waiting = db.sql("""
                 SELECT entry_id, payload FROM outbox.audit_outbox ORDER BY created_at LIMIT ?
                 FOR UPDATE SKIP LOCKED""")
                 .param(BATCH)
                 .query((rs, i) -> new Waiting(rs.getObject(1, UUID.class), rs.getString(2))).list();
         if (waiting.isEmpty()) return new Round(0, false);
+        StringJoiner body = new StringJoiner(",", "[", "]");
+        for (Waiting entry : waiting) body.add(entry.payload());
         Taken taken;
         try {
             taken = audit.post().uri("/internal/audit/batch").contentType(MediaType.APPLICATION_JSON)
-                    .body(waiting.stream().map(Waiting::payload).collect(Collectors.joining(",", "[", "]")))
+                    .body(body.toString())
                     .retrieve().body(Taken.class);
         } catch (RestClientResponseException e) {
             // Gateway errors mean nobody is there. Anything else may be one bad entry: find it one by one.

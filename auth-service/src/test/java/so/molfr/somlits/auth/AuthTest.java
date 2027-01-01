@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -18,6 +19,7 @@ import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import so.molfr.somlits.auth.infra.Tokens;
 import org.junit.jupiter.api.Test;
+import so.molfr.somlits.security.RegionStates;
 import so.molfr.somlits.test.ServiceTest;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -156,8 +158,8 @@ class AuthTest extends ServiceTest {
         owner();
         setPin("4821");
         var codes = parallel(20, i -> () -> login(PHONE, "0001").code());
-        assertEquals(5, codes.stream().filter("INVALID_CREDENTIALS"::equals).count());
-        assertEquals(15, codes.stream().filter("LOCKED"::equals).count());
+        assertEquals(5, Collections.frequency(codes, "INVALID_CREDENTIALS"));
+        assertEquals(15, Collections.frequency(codes, "LOCKED"));
     }
 
     @Test @Req("FR-UR-106")
@@ -201,7 +203,7 @@ class AuthTest extends ServiceTest {
                 Map.of("roleCode", "R22", "scopeLevel", "DISTRICT", "scopeCode", "0703")).code());
         assertEquals(403, call("POST", url, clerk.token(), ok).status());
 
-        Function none = new Function();
+        RegionStates none = RegionStates.NONE;
         assertTrue(Scope.district("0703").covers(Scope.district("0703"), none));
         assertFalse(Scope.district("0703").covers(Scope.district("0704"), none));
         assertTrue(Scope.NATIONAL.covers(Scope.district("2201"), none));
@@ -466,10 +468,6 @@ class AuthTest extends ServiceTest {
             return true;
         });
         assertEquals(1, audited("ROLE_REVOKED", clerk));
-    }
-
-    static class Function implements java.util.function.Function<String, Optional<String>> {
-        @Override public Optional<String> apply(String region) { return Optional.empty(); }
     }
 
     @Test @Req({"FR-UR-54", "FR-UR-95", "FR-UR-96"})

@@ -1,5 +1,6 @@
 package so.molfr.somlits.id;
 
+import java.util.Map;
 import org.springframework.boot.SpringApplication;
 import so.molfr.somlits.test.DevConfig;
 import so.molfr.somlits.test.DevAccessConfig;
@@ -10,7 +11,9 @@ import so.molfr.somlits.test.TestDatabase;
  */
 public class IdDevServer {
     public static void main(String[] args) {
-        TestDatabase.properties().forEach(System::setProperty);
+        for (Map.Entry<String, String> property : TestDatabase.properties().entrySet()) {
+            System.setProperty(property.getKey(), property.getValue());
+        }
         SpringApplication.from(IdApplication::main).with(DevConfig.class, DevAccessConfig.class).run(args);
     }
 }

@@ -19,7 +19,7 @@ class ErrorHandling extends ResponseEntityExceptionHandler {
     @ExceptionHandler(ApiException.class)
     ResponseEntity<ProblemDetail> refused(ApiException e, HttpServletRequest request) {
         if (e.status() == 403) problems.record(request);
-        var response = ResponseEntity.status(e.status());
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(e.status());
         if (e.retryAfterSeconds() != null) response.header(HttpHeaders.RETRY_AFTER, e.retryAfterSeconds().toString());
         return response.body(Problems.detail(e.status(), e.code(), e.getMessage()));
     }

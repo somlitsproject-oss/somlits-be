@@ -12,9 +12,13 @@ public class DevAccessConfig {
     @Bean
     @Primary
     AccessClient devAccess(RemoteAccessClient auth) {
-        return (issuer, subject) -> DevUsers.ALL.stream()
-                .filter(u -> DevStaff.ISSUER.equals(issuer) && u.subject().equals(subject))
-                .findFirst().map(DevUsers.User::access)
-                .orElseGet(() -> auth.accessOf(issuer, subject));
+        return (issuer, subject) -> {
+            if (DevStaff.ISSUER.equals(issuer)) {
+                for (DevUsers.User user : DevUsers.ALL) {
+                    if (user.subject().equals(subject)) return user.access();
+                }
+            }
+            return auth.accessOf(issuer, subject);
+        };
     }
 }

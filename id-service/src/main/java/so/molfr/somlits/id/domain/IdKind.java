@@ -51,23 +51,40 @@ public enum IdKind {
 
     public String format(IdScope s, int year, long seq) {
         String n = String.format("%0" + width + "d", seq);
-        return switch (this) {
-            case OWNER -> "SO-" + s.region() + "-" + n + "-" + CheckDigit.of(s.region() + n);
-            case KEEPER -> "KP-" + s.region() + "-" + n + "-" + CheckDigit.of(s.region() + n);
-            case PIN -> { String d = s.region() + s.district() + n; yield d + CheckDigit.of(d); }
-            case BUSINESS -> "SOB-" + n;
-            case LICENCE -> "TRD-" + s.region() + "-" + n;
-            case STAFF -> "STF-" + n;
-            case TABLET -> "TAB-" + n;
-            case IMPORT_AUTHORITY -> "IA-" + n + "-" + s.country();
-            case HELPDESK -> "HDA-" + n;
-            case SOC -> "SOCA-" + n;
-            case HERD -> "HRD-" + s.region() + "-" + n;
-            case PERMIT -> "MP-" + s.region() + "-" + year + "-" + n;
-            case TRANSFER -> "TR-" + String.format("%02d", year % 100) + "-" + n;
-            case CONSIGNMENT -> "CNS-" + year + "-" + n;
-            case EXPORT_CERT -> "SO-" + s.country() + "-" + year + "-" + n;
-            case ANIMAL, TMP -> throw new IllegalStateException(name() + " is not issued here");
-        };
+        switch (this) {
+            case OWNER:
+                return "SO-" + s.region() + "-" + n + "-" + CheckDigit.of(s.region() + n);
+            case KEEPER:
+                return "KP-" + s.region() + "-" + n + "-" + CheckDigit.of(s.region() + n);
+            case PIN:
+                String digits = s.region() + s.district() + n;
+                return digits + CheckDigit.of(digits);
+            case BUSINESS:
+                return "SOB-" + n;
+            case LICENCE:
+                return "TRD-" + s.region() + "-" + n;
+            case STAFF:
+                return "STF-" + n;
+            case TABLET:
+                return "TAB-" + n;
+            case IMPORT_AUTHORITY:
+                return "IA-" + n + "-" + s.country();
+            case HELPDESK:
+                return "HDA-" + n;
+            case SOC:
+                return "SOCA-" + n;
+            case HERD:
+                return "HRD-" + s.region() + "-" + n;
+            case PERMIT:
+                return "MP-" + s.region() + "-" + year + "-" + n;
+            case TRANSFER:
+                return "TR-" + String.format("%02d", year % 100) + "-" + n;
+            case CONSIGNMENT:
+                return "CNS-" + year + "-" + n;
+            case EXPORT_CERT:
+                return "SO-" + s.country() + "-" + year + "-" + n;
+            default:
+                throw new IllegalStateException(name() + " is not issued here");
+        }
     }
 }

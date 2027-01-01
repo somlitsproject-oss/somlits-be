@@ -19,7 +19,7 @@ public final class ChainHash {
     private ChainHash() {}
 
     public static byte[] of(byte[] key, byte[] previous, List<String> fields) {
-        var out = new ByteArrayOutputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(previous);
         for (String f : fields) {
             if (f == null) {
@@ -31,7 +31,7 @@ public final class ChainHash {
             out.writeBytes(b);
         }
         try {
-            var mac = Mac.getInstance("HmacSHA256");
+            Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));
             return mac.doFinal(out.toByteArray());
         } catch (NoSuchAlgorithmException | InvalidKeyException e) {

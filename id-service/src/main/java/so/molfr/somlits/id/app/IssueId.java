@@ -2,6 +2,7 @@ package so.molfr.somlits.id.app;
 
 import java.time.Clock;
 import java.time.ZoneId;
+import java.util.Optional;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,14 +52,14 @@ public class IssueId implements IdClient {
         String counterScope = counterScope(kind, scope, year);
         String requestScope = scope.region() + "|" + scope.district() + "|" + scope.country();
 
-        var found = store.findByKey(requestKey);
+        Optional<IdStore.Issued> found = store.findByKey(requestKey);
         if (found.isPresent()) return replay(found.get(), kind, requestScope);
 
         long seq = store.next(kind, counterScope);
         if (seq > kind.max()) {
             throw new ApiException("SEQUENCE_FULL", 422, "No numbers left for " + kind + " " + counterScope);
         }
-        var issued = new IdStore.Issued(kind.format(scope, year, seq), kind, requestScope);
+        IdStore.Issued issued = new IdStore.Issued(kind.format(scope, year, seq), kind, requestScope);
         if (!store.save(issued, counterScope, seq, requestKey, issuedBy)) {
             // A parallel request with the same key won; its number is committed and visible now.
             return replay(store.findByKey(requestKey).orElseThrow(), kind, requestScope);
@@ -77,14 +78,22 @@ public class IssueId implements IdClient {
 
     private static String counterScope(IdKind kind, IdScope s, int year) {
         if (kind == IdKind.IMPORT_AUTHORITY) need(COUNTRY, s.country(), "country");
-        return switch (kind.counter) {
-            case ALL -> "ALL";
-            case REGION -> need(TWO_DIGITS, s.region(), "region");
-            case DISTRICT -> need(TWO_DIGITS, s.region(), "region") + need(TWO_DIGITS, s.district(), "district");
-            case REGION_YEAR -> need(TWO_DIGITS, s.region(), "region") + "-" + year;
-            case YEAR -> String.valueOf(year);
-            case COUNTRY_YEAR -> need(COUNTRY, s.country(), "country") + "-" + year;
-        };
+        switch (kind.counter) {
+            case ALL:
+                return "ALL";
+            case REGION:
+                return need(TWO_DIGITS, s.region(), "region");
+            case DISTRICT:
+                return need(TWO_DIGITS, s.region(), "region") + need(TWO_DIGITS, s.district(), "district");
+            case REGION_YEAR:
+                return need(TWO_DIGITS, s.region(), "region") + "-" + year;
+            case YEAR:
+                return String.valueOf(year);
+            case COUNTRY_YEAR:
+                return need(COUNTRY, s.country(), "country") + "-" + year;
+            default:
+                throw new IllegalStateException("Unknown counter " + kind.counter);
+        }
     }
 
     private static String need(Pattern p, String value, String name) {

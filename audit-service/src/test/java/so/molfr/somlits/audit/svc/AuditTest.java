@@ -1,5 +1,6 @@
 package so.molfr.somlits.audit.svc;
 
+import java.util.List;
 import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -189,7 +190,7 @@ class AuditTest extends ServiceTest {
     void datesBeyondThePartitionsStillSave() {
         audit.record(AuditEvent.of("TEST").occurredAt(Instant.parse("2030-05-01T00:00:00Z")).record("THING", "far").build());
         assertEquals(1, count("SELECT count(*) FROM audit.audit_entry_default"));
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("default partition")));
+        assertTrue(warningContains("default partition"));
         tamper("DELETE FROM audit.audit_entry_default", "DELETE FROM audit.audit_pending");
     }
 
@@ -268,7 +269,7 @@ class AuditTest extends ServiceTest {
         app.execute(FORGE);
         chain.verify();
         assertEquals(1, count("SELECT count(*) FROM audit.audit_check WHERE NOT ok"));
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("last chain check failed")),
+        assertTrue(warningContains("last chain check failed"),
                 chain.warnings().toString());
     }
 
@@ -282,11 +283,11 @@ class AuditTest extends ServiceTest {
         for (int i = 0; i < 2; i++) {
             assertEquals(422, call("POST", "/internal/audit", null, sent, "X-Internal-Key", key).status());
         }
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("1 entries were refused")),
+        assertTrue(warningStartsWith("1 entries were refused"),
                 chain.warnings().toString());
         sent.remove("newValue");
         assertEquals(204, call("POST", "/internal/audit", null, sent, "X-Internal-Key", key).status());
-        assertTrue(chain.warnings().stream().noneMatch(w -> w.contains("refused")));
+        assertFalse(warningContains("refused"));
     }
 
     private Map<String, Object> delivered(UUID id, String newValue) {
@@ -308,7 +309,7 @@ class AuditTest extends ServiceTest {
         assertEquals(1, reply.body().path("refused").size());
         assertEquals(bad.toString(), reply.body().path("refused").get(0).asText());
         assertEquals(2, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'BATCH'"));
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("1 entries were refused")));
+        assertTrue(warningStartsWith("1 entries were refused"));
         assertEquals(401, call("POST", "/internal/audit/batch", null, batch).status());
     }
 
@@ -377,9 +378,10 @@ class AuditTest extends ServiceTest {
                     'load', 'SYSTEM', 'x' FROM generate_series(1, 20000) RETURNING event_no, entry_id, occurred_at)
                 INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e ORDER BY event_no LIMIT 5000""");
         admin.execute("ANALYZE audit.audit_entry; ANALYZE audit.audit_pending");
-        var plan = admin.queryForList("EXPLAIN (ANALYZE) " + ChainService.WAITING, String.class);
-        assertTrue(plan.stream().noneMatch(l -> l.contains("Seq Scan on audit_entry_2026_12") && !l.contains("never executed")),
-                String.join("\n", plan));
+        List<String> plan = admin.queryForList("EXPLAIN (ANALYZE) " + ChainService.WAITING, String.class);
+        for (String line : plan) {
+            assertFalse(readsWholePartition(line), String.join("\n", plan));
+        }
     }
 
     @Test @Req({"NFR-13", "US-AUD-01"})
@@ -425,8 +427,7 @@ class AuditTest extends ServiceTest {
     @Test @Req("FR-UR-105")
     void aRefusedRequestOnAVeryLongAddressIsStillRecorded() throws Exception {
         String path = "/v1/audit-entries/" + (UUID.randomUUID() + "-").repeat(10)
-                + java.util.stream.Stream.generate(() -> UUID.randomUUID().toString()).limit(150)
-                        .collect(java.util.stream.Collectors.joining());
+                + randomIds(150);
         var stranger = so.molfr.somlits.test.DevStaff.token("nobody", clock.instant(), true);
         assertEquals(403, call("GET", path, stranger, null).status());
         assertEquals(1, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'ACCESS_DENIED'"));
@@ -468,13 +469,12 @@ class AuditTest extends ServiceTest {
                 + "SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
                 + "WHERE ok AND mac IS NOT NULL");
         assertFalse(chain.lastCheck().ok());
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("last chain check failed")));
+        assertTrue(warningContains("last chain check failed"));
     }
 
     @Test @Req("FR-UR-105")
     void anEntryTheDatabaseCannotStoreIsRefusedAndReported() throws Exception {
-        var longId = java.util.stream.Stream.generate(() -> UUID.randomUUID().toString()).limit(100)
-                .collect(java.util.stream.Collectors.joining());
+        String longId = randomIds(100);
         var tooLong = delivered(UUID.randomUUID(), null);
         tooLong.put("recordType", "THING");
         tooLong.put("recordId", longId);
@@ -483,7 +483,7 @@ class AuditTest extends ServiceTest {
         for (var bad : java.util.List.of(tooLong, badDate)) {
             assertEquals(422, call("POST", "/internal/audit", null, bad, "X-Internal-Key", KEY).status());
         }
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("2 entries were refused")),
+        assertTrue(warningStartsWith("2 entries were refused"),
                 chain.warnings().toString());
         var batch = call("POST", "/internal/audit/batch", null,
                 java.util.List.of(tooLong, delivered(UUID.randomUUID(), null)), "X-Internal-Key", KEY);
@@ -563,8 +563,50 @@ class AuditTest extends ServiceTest {
     void theWaitingWarningDoesNotReadAWholeMonth() {
         load(20000, 5000);
         String plan = plan(ChainService.LATE);
-        assertTrue(plan.lines().noneMatch(l -> l.contains("Seq Scan on audit_entry_2026_12")
-                && !l.contains("never executed")), plan);
-        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("waited over 1 minute")));
+        for (String line : plan.split("\n")) {
+            assertFalse(readsWholePartition(line), plan);
+        }
+        assertTrue(warningContains("waited over 1 minute"));
+    }
+
+    @Test @Req("NFR-13")
+    void theChainStatusIsShownToOfficersOnly() throws Exception {
+        sealedTrail();
+        app.execute(FORGE);
+        chain.verify();
+        for (String role : new String[] {"R22", "R21"}) {
+            var reply = call("GET", "/v1/audit-chain/status", staff(role, Scope.NATIONAL).token(), null);
+            assertEquals(200, reply.status(), role);
+            assertEquals(1, reply.body().path("lastSealed").asLong());
+            assertFalse(reply.body().path("lastCheck").path("ok").asBoolean(true));
+            assertTrue(reply.body().path("warnings").toString().contains("last chain check failed"));
+        }
+        assertEquals(401, call("GET", "/v1/audit-chain/status", null, null).status());
+        assertEquals(403, call("GET", "/v1/audit-chain/status", staff("DPO", Scope.NATIONAL).token(), null).status());
+        assertEquals(403, call("GET", "/v1/audit-chain/status", staff(null, null).token(), null).status());
+    }
+
+    private boolean warningContains(String part) {
+        for (String warning : chain.warnings()) {
+            if (warning.contains(part)) return true;
+        }
+        return false;
+    }
+
+    private boolean warningStartsWith(String start) {
+        for (String warning : chain.warnings()) {
+            if (warning.startsWith(start)) return true;
+        }
+        return false;
+    }
+
+    private static boolean readsWholePartition(String planLine) {
+        return planLine.contains("Seq Scan on audit_entry_2026_12") && !planLine.contains("never executed");
+    }
+
+    private static String randomIds(int count) {
+        StringBuilder ids = new StringBuilder();
+        for (int i = 0; i < count; i++) ids.append(UUID.randomUUID());
+        return ids.toString();
     }
 }

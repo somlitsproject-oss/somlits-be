@@ -1,8 +1,8 @@
 package so.molfr.somlits.settings.api;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -20,6 +20,8 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.security.Caller;
+import so.molfr.somlits.security.Grant;
+import so.molfr.somlits.security.RegionStates;
 import so.molfr.somlits.security.Scope;
 import so.molfr.somlits.security.ScopeLevel;
 import so.molfr.somlits.settings.app.CodeListService;
@@ -74,14 +76,27 @@ class SettingsController {
     @PreAuthorize("hasAnyRole('R21','R22')")
     List<SettingsService.History> history(@PathVariable String key) {
         // An area administrator sees what applies to their area: its own values and those above and below (FR-UR-93).
-        var grants = Caller.access().grants().stream()
-                .filter(g -> g.roleCode().equals("R21") || g.roleCode().equals("R22")).toList();
-        var states = new HashMap<String, Optional<String>>();
-        Function<String, Optional<String>> stateOf = region -> states.computeIfAbsent(region, org::stateOfRegion);
-        return settings.history(key).stream().filter(h -> {
-            var row = new Scope(ScopeLevel.valueOf(h.scopeLevel()), h.scopeCode());
-            return grants.stream().anyMatch(g -> g.scope().covers(row, stateOf) || row.covers(g.scope(), stateOf));
-        }).toList();
+        List<Grant> adminGrants = new ArrayList<>();
+        for (Grant grant : Caller.access().grants()) {
+            if (grant.roleCode().equals("R21") || grant.roleCode().equals("R22")) adminGrants.add(grant);
+        }
+        // Each region is looked up once for the whole list.
+        Map<String, Optional<String>> states = new HashMap<>();
+        RegionStates stateOf = region -> {
+            if (!states.containsKey(region)) states.put(region, org.stateOfRegion(region));
+            return states.get(region);
+        };
+        List<SettingsService.History> visible = new ArrayList<>();
+        for (SettingsService.History entry : settings.history(key)) {
+            Scope row = new Scope(ScopeLevel.valueOf(entry.scopeLevel()), entry.scopeCode());
+            for (Grant grant : adminGrants) {
+                if (grant.scope().covers(row, stateOf) || row.covers(grant.scope(), stateOf)) {
+                    visible.add(entry);
+                    break;
+                }
+            }
+        }
+        return visible;
     }
 
     @GetMapping("/code-lists/{name}")

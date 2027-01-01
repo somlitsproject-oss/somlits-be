@@ -1,6 +1,7 @@
 package so.molfr.somlits.settings.app;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -54,19 +55,24 @@ public class OrgService implements OrgClient {
                 .params(scope.code(), scope.level().name()).query(Long.class).single() == 1;
     }
 
+    private boolean validUnit(OrgUnit u, String code) {
+        if (u.name() == null || u.name().isBlank() || u.level() == null) return false;
+        if (u.level().equals("STATE")) return code.matches("[A-Z0-9]{1,6}") && u.parentCode() == null;
+        if (u.level().equals("REGION")) return code.matches("\\d{2}") && hasUnit(u.parentCode(), "STATE");
+        if (u.level().equals("DISTRICT")) {
+            return code.matches("\\d{4}") && u.parentCode() != null && code.startsWith(u.parentCode())
+                    && hasUnit(u.parentCode(), "REGION");
+        }
+        return false;
+    }
+
     /** The loader for the client's state, region and district file. Parents must come before children. */
     @Transactional
     public void addUnits(List<OrgUnit> units) {
         for (OrgUnit u : units) {
             if (u == null) throw new ApiException("BAD_VALUE", 422, "The list has an empty entry");
             String code = u.code() == null ? "" : u.code();
-            boolean ok = u.name() != null && !u.name().isBlank() && u.level() != null && switch (u.level()) {
-                case "STATE" -> code.matches("[A-Z0-9]{1,6}") && u.parentCode() == null;
-                case "REGION" -> code.matches("\\d{2}") && hasUnit(u.parentCode(), "STATE");
-                case "DISTRICT" -> code.matches("\\d{4}") && u.parentCode() != null
-                        && code.startsWith(u.parentCode()) && hasUnit(u.parentCode(), "REGION");
-                default -> false;
-            };
+            boolean ok = validUnit(u, code);
             if (!ok) throw new ApiException("BAD_VALUE", 422, "Refused org unit " + code + ": check name, level, code and parent");
             String oldName = db.sql("SELECT name FROM platform.org_unit WHERE code = ?").param(code)
                     .query(String.class).optional().orElse(null);
@@ -115,7 +121,7 @@ public class OrgService implements OrgClient {
         UUID id = UUID.randomUUID();
         db.sql("INSERT INTO platform.office (office_id, name, level, org_unit_code, contact, active) VALUES (?, ?, ?, ?, ?, true)")
                 .params(java.util.Arrays.asList(id, name, level, orgUnitCode, contact)).update();
-        var details = new java.util.LinkedHashMap<String, String>(); // never the contact: it may be a person's phone
+        Map<String, String> details = new LinkedHashMap<>(); // never the contact: it may be a person's phone
         details.put("name", name);
         details.put("level", level);
         details.put("orgUnitCode", orgUnitCode);
@@ -137,7 +143,9 @@ public class OrgService implements OrgClient {
             throw new ApiException("BAD_VALUE", 422,
                     "Link an open district to a district office or to its own regional office");
         }
-        String before = officeFor(districtCode).map(UUID::toString).orElse(null);
+        String before = null;
+        Optional<UUID> previous = officeFor(districtCode);
+        if (previous.isPresent()) before = previous.get().toString();
         Timestamp now = Timestamp.from(clock.instant());
         db.sql("UPDATE platform.office_coverage SET valid_to = ? WHERE district_code = ? AND valid_to IS NULL")
                 .params(now, districtCode).update();
@@ -151,8 +159,11 @@ public class OrgService implements OrgClient {
     @Transactional
     public void setOfficeActive(UUID officeId, boolean active, String reason) {
         if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
-        var office = offices().stream().filter(o -> o.officeId().equals(officeId)).findFirst()
-                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such office"));
+        Office office = null;
+        for (Office candidate : offices()) {
+            if (candidate.officeId().equals(officeId)) office = candidate;
+        }
+        if (office == null) throw new ApiException("NOT_FOUND", 404, "No such office");
         if (!active && count("SELECT count(*) FROM platform.office_coverage WHERE office_id = ? AND valid_to IS NULL",
                 officeId) > 0) {
             throw new ApiException("OFFICE_IN_USE", 409, "Link its districts to another office first");
@@ -170,8 +181,11 @@ public class OrgService implements OrgClient {
     @Transactional
     public void setUnitActive(String code, boolean active, String reason) {
         if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
-        var unit = units().stream().filter(u -> u.code().equals(code)).findFirst()
-                .orElseThrow(() -> new ApiException("NOT_FOUND", 404, "No such unit"));
+        OrgUnit unit = null;
+        for (OrgUnit candidate : units()) {
+            if (candidate.code().equals(code)) unit = candidate;
+        }
+        if (unit == null) throw new ApiException("NOT_FOUND", 404, "No such unit");
         if (!active) {
             if (count("SELECT count(*) FROM platform.org_unit WHERE parent_code = ? AND active", code)
                     + count("SELECT count(*) FROM platform.office WHERE org_unit_code = ? AND active", code) > 0) {

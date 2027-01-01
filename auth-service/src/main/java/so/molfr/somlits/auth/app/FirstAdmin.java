@@ -1,5 +1,6 @@
 package so.molfr.somlits.auth.app;
 
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -50,9 +51,11 @@ public class FirstAdmin implements ApplicationRunner {
                 .query(Long.class).single() > 0) {
             return;
         }
-        var id = db.sql("SELECT account_id FROM auth.auth_account WHERE external_issuer = ? AND external_subject = ?")
-                .params(issuer.issuer(), objectId).query(java.util.UUID.class).optional()
-                .orElseGet(() -> accounts.linkStaffAccount(null, issuer.issuer(), objectId));
+        Optional<java.util.UUID> existing = db.sql("SELECT account_id FROM auth.auth_account WHERE external_issuer = ? AND external_subject = ?")
+                .params(issuer.issuer(), objectId).query(java.util.UUID.class).optional();
+        java.util.UUID id;
+        if (existing.isPresent()) id = existing.get();
+        else id = accounts.linkStaffAccount(null, issuer.issuer(), objectId);
         accounts.grantRole(id, "R21", Scope.NATIONAL, null, null);
         log.warn("SECURITY first national administrator set up: account {}", id);
     }

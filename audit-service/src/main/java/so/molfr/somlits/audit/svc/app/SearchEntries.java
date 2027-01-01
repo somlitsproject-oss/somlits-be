@@ -2,6 +2,7 @@ package so.molfr.somlits.audit.svc.app;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -9,7 +10,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -60,7 +61,7 @@ public class SearchEntries {
             }
         }
         int limit = q.limit() == null ? 50 : Math.max(1, Math.min(200, q.limit()));
-        var sql = new StringBuilder("SELECT * FROM audit.audit_entry WHERE true");
+        StringBuilder sql = new StringBuilder("SELECT * FROM audit.audit_entry WHERE true");
         Map<String, Object> p = new HashMap<>();
         if (q.from() != null) add(sql, p, " AND occurred_at >= :from", "from", start(q.from()));
         if (q.to() != null) add(sql, p, " AND occurred_at < :to", "to", start(q.to().plusDays(1)));
@@ -93,7 +94,9 @@ public class SearchEntries {
         }
         audit.record(AuditEvent.of("VIEW").record("AUDIT_TRAIL",
                 q.recordId() != null ? q.recordId() : q.from() + ".." + q.to()).change(null, filters(q)).build());
-        return new Page(rows.stream().map(Row::entry).toList(), next);
+        List<Entry> entries = new ArrayList<>();
+        for (Row row : rows) entries.add(row.entry());
+        return new Page(entries, next);
     }
 
     @Transactional
@@ -111,17 +114,23 @@ public class SearchEntries {
 
     /** Who or what was looked for, as JSON; filters that were not used are left out. */
     private String filters(Query q) {
-        var used = new LinkedHashMap<String, String>();
-        var all = Arrays.asList(q.from(), q.to(), q.recordType(), q.recordId(), q.actorId(), q.action(), q.district());
-        var names = List.of("from", "to", "recordType", "recordId", "actorId", "action", "district");
-        for (int i = 0; i < names.size(); i++) {
-            if (all.get(i) != null) used.put(names.get(i), all.get(i).toString());
-        }
+        Map<String, String> used = new LinkedHashMap<>();
+        putIfGiven(used, "from", q.from());
+        putIfGiven(used, "to", q.to());
+        putIfGiven(used, "recordType", q.recordType());
+        putIfGiven(used, "recordId", q.recordId());
+        putIfGiven(used, "actorId", q.actorId());
+        putIfGiven(used, "action", q.action());
+        putIfGiven(used, "district", q.district());
         try {
             return json.writeValueAsString(used);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static void putIfGiven(Map<String, String> used, String name, Object value) {
+        if (value != null) used.put(name, value.toString());
     }
 
     private static void add(StringBuilder sql, Map<String, Object> params, String clause, String name, Object value) {
@@ -135,8 +144,8 @@ public class SearchEntries {
 
     private static Entry entry(ResultSet rs) throws SQLException {
         Instant at = rs.getTimestamp("occurred_at").toInstant();
-        var lat = rs.getBigDecimal("latitude");
-        var lon = rs.getBigDecimal("longitude");
+        BigDecimal lat = rs.getBigDecimal("latitude");
+        BigDecimal lon = rs.getBigDecimal("longitude");
         return new Entry(rs.getObject("entry_id", UUID.class),
                 "AUD-" + (at.atZone(ZoneOffset.UTC).getYear() % 100) + "-" + rs.getLong("event_no"), at,
                 rs.getString("action"), rs.getString("outcome"), rs.getObject("actor_id", UUID.class),

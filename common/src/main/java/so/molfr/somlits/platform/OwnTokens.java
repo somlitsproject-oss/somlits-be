@@ -43,13 +43,13 @@ public class OwnTokens {
     public RSAPublicKey key() { return key; }
 
     public JwtDecoder decoder() {
-        var decoder = NimbusJwtDecoder.withPublicKey(key).signatureAlgorithm(SignatureAlgorithm.RS256).build();
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey(key).signatureAlgorithm(SignatureAlgorithm.RS256).build();
         decoder.setJwtValidator(validator(ISSUER, AUDIENCE, clock));
         return decoder;
     }
 
     public static OAuth2TokenValidator<Jwt> validator(String issuer, String audience, Clock clock) {
-        var time = new JwtTimestampValidator(Duration.ZERO);
+        JwtTimestampValidator time = new JwtTimestampValidator(Duration.ZERO);
         time.setClock(clock);
         return new DelegatingOAuth2TokenValidator<>(time,
                 new JwtClaimValidator<Object>(JwtClaimNames.ISS, iss -> iss != null && issuer.equals(iss.toString())),

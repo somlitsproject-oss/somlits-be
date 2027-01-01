@@ -4,7 +4,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -16,7 +18,9 @@ import so.molfr.somlits.audit.AuditEvent;
 import so.molfr.somlits.audit.AuditSink;
 import so.molfr.somlits.audit.PersonalData;
 import so.molfr.somlits.common.ApiException;
+import so.molfr.somlits.security.Access;
 import so.molfr.somlits.security.Caller;
+import so.molfr.somlits.security.CallerToken;
 import so.molfr.somlits.security.Grant;
 
 /** Fills in who, when and from where, inside the service where it happened. */
@@ -53,15 +57,25 @@ public class AuditRecorder implements AuditClient {
         }
         HttpServletRequest request = RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes a
                 ? a.getRequest() : null;
-        var access = Caller.token().map(t -> t.access()).orElse(null);
+        Access access = null;
+        Optional<CallerToken> token = Caller.token();
+        if (token.isPresent()) access = token.get().access();
 
         UUID id = e.entryId() != null ? e.entryId() : UUID.randomUUID();
         Instant at = (e.occurredAt() != null ? e.occurredAt() : clock.instant()).truncatedTo(ChronoUnit.MICROS);
         UUID actorId = e.actorId() != null || access == null ? e.actorId() : access.accountId();
-        String actor = e.actorLabel() != null ? e.actorLabel()
-                : actorId != null ? actorId.toString() : request == null ? "SYSTEM" : "UNKNOWN";
-        String role = e.actorRole() != null || access == null || access.grants().isEmpty() ? e.actorRole()
-                : String.join(",", access.grants().stream().map(Grant::roleCode).distinct().sorted().toList());
+        String actor = e.actorLabel();
+        if (actor == null) {
+            if (actorId != null) actor = actorId.toString();
+            else if (request == null) actor = "SYSTEM";
+            else actor = "UNKNOWN";
+        }
+        String role = e.actorRole();
+        if (role == null && access != null && !access.grants().isEmpty()) {
+            Set<String> roleCodes = new TreeSet<>(); // each once, in order
+            for (Grant grant : access.grants()) roleCodes.add(grant.roleCode());
+            role = String.join(",", roleCodes);
+        }
         String channel = e.channel() != null ? e.channel() : header(request, "X-Channel", "[A-Z_]{3,10}");
         if (channel == null || !CHANNELS.contains(channel)) channel = request == null ? "SYSTEM" : "WEB";
         String device = e.deviceId() != null ? e.deviceId() : header(request, "X-Device-Id", "[A-Za-z0-9-]{1,40}");

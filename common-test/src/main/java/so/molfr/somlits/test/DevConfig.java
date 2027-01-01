@@ -2,11 +2,14 @@ package so.molfr.somlits.test;
 
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.Operation;
+import io.swagger.v3.oas.models.PathItem;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.parameters.HeaderParameter;
 import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.oas.models.security.SecurityScheme;
 import java.time.Clock;
+import java.util.Map;
 import org.springdoc.core.customizers.OpenApiCustomizer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
@@ -34,13 +37,15 @@ public class DevConfig {
     /** /internal calls are refused without the shared key, so Swagger shows it, filled with the dev value. */
     @Bean
     public OpenApiCustomizer internalKeyField(@Value("${somlits.internal-key}") String key) {
-        return api -> api.getPaths().forEach((path, item) -> {
-            if (path.startsWith("/internal/")) {
-                item.readOperations().forEach(operation -> operation.addParametersItem(
-                        new HeaderParameter().name("X-Internal-Key").required(true)
-                                .schema(new StringSchema()._default(key))));
+        return api -> {
+            for (Map.Entry<String, PathItem> path : api.getPaths().entrySet()) {
+                if (!path.getKey().startsWith("/internal/")) continue;
+                for (Operation operation : path.getValue().readOperations()) {
+                    operation.addParametersItem(new HeaderParameter().name("X-Internal-Key").required(true)
+                            .schema(new StringSchema()._default(key)));
+                }
             }
-        });
+        };
     }
 
     @Bean

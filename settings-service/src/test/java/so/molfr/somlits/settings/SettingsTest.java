@@ -1,9 +1,12 @@
 package so.molfr.somlits.settings;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -110,7 +113,9 @@ class SettingsTest extends ServiceTest {
         assertEquals(4, settings.get(Key.PIN_MAX_ATTEMPTS));
         assertEquals("VERSION_CONFLICT", put(t, pin, 0, "NATIONAL", "ALL", "3").code());
         var both = parallel(2, i -> () -> put(t, pin, 1, "NATIONAL", "ALL", "5").status());
-        assertEquals(List.of(200, 409), both.stream().sorted().toList());
+        List<Integer> statuses = new ArrayList<>(both);
+        Collections.sort(statuses);
+        assertEquals(List.of(200, 409), statuses);
         var history = call("GET", "/v1/settings/" + pin + "/history", t, null).body();
         assertEquals(2, history.size());
         assertEquals("test", history.get(0).path("reason").asText());
@@ -140,7 +145,8 @@ class SettingsTest extends ServiceTest {
     void codeListsKeepRowsAndSendOnlyChanges() throws Exception {
         String t = admin().token();
         var species = codeLists.activeItems("species");
-        long revision = species.stream().mapToLong(CodeListClient.CodeItem::revision).max().orElseThrow();
+        long revision = 0;
+        for (CodeListClient.CodeItem item : species) revision = Math.max(revision, item.revision());
         var donkey = Map.of("labelSo", "Dameer", "labelEn", "Donkey", "active", false, "reason", "test");
         assertEquals(200, call("PUT", "/v1/code-lists/species/items/DONKEY", t, donkey).status());
         assertFalse(codeLists.isActive("species", "DONKEY"));
@@ -240,7 +246,8 @@ class SettingsTest extends ServiceTest {
         put(t, key, 0, "DISTRICT", "2201", "true");
         String url = "/v1/settings/" + key + "/history";
         var seen = new java.util.TreeSet<String>();
-        call("GET", url, staff("R21", region("07")).token(), null).body().forEach(h -> seen.add(h.path("scopeCode").asText()));
+        JsonNode rows = call("GET", url, staff("R21", region("07")).token(), null).body();
+        for (JsonNode row : rows) seen.add(row.path("scopeCode").asText());
         assertEquals(java.util.Set.of("ALL", "07", "0703"), seen);
         assertEquals(5, call("GET", url, t, null).body().size());
     }

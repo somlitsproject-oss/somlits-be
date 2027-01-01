@@ -4,6 +4,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,7 @@ import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.platform.StaffIssuer;
 import so.molfr.somlits.security.Access;
 import so.molfr.somlits.security.Caller;
+import so.molfr.somlits.security.Grant;
 import so.molfr.somlits.security.Scope;
 import so.molfr.somlits.security.ScopeLevel;
 import so.molfr.somlits.settings.api.OrgClient;
@@ -134,7 +136,8 @@ class UserController {
         if (body.roles() == null || body.roles().isEmpty() || body.roles().size() > 20) {
             throw new ApiException("BAD_VALUE", 422, "Give at least one role");
         }
-        var roles = body.roles().stream().map(this::checked).toList();
+        List<NewRole> roles = new ArrayList<>();
+        for (RoleRequest request : body.roles()) roles.add(checked(request));
         StaffIssuer entra = issuer.getIfAvailable();
         if (entra == null) throw new ApiException("STAFF_SIGN_IN_OFF", 503, "Staff sign-in is not configured");
         return new NewStaff(text(body.fullName(), "full name"), text(body.nationalId(), "national ID"),
@@ -153,8 +156,8 @@ class UserController {
     @GetMapping("/users/{id}")
     Details view(@PathVariable UUID id) {
         requireReader();
-        var scopes = accounts.scopesOf(id);
-        if (READERS.stream().noneMatch(role -> covers(role, scopes))) {
+        List<Scope> scopes = accounts.scopesOf(id);
+        if (!mayRead(scopes)) {
             throw new AccessDeniedException("You may not see this account");
         }
         Details details = staffAccounts.view(id);
@@ -165,12 +168,14 @@ class UserController {
     @GetMapping("/users")
     UserPage list(@RequestParam(defaultValue = "") String after) {
         requireReader();
-        var page = staffAccounts.page(after);
-        var mine = page.stream().filter(s -> {
-            var scopes = accounts.scopesOf(s.accountId());
-            return READERS.stream().anyMatch(role -> covers(role, scopes));
-        }).toList();
-        return new UserPage(mine, StaffAccounts.isFullPage(page) ? page.getLast().staffNumber() : null);
+        List<Summary> page = staffAccounts.page(after);
+        List<Summary> mine = new ArrayList<>();
+        for (Summary summary : page) {
+            if (mayRead(accounts.scopesOf(summary.accountId()))) mine.add(summary);
+        }
+        String next = null;
+        if (StaffAccounts.isFullPage(page)) next = page.getLast().staffNumber();
+        return new UserPage(mine, next);
     }
 
     @PutMapping("/users/{id}")
@@ -228,7 +233,7 @@ class UserController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void revoke(@PathVariable UUID id, @PathVariable UUID assignmentId) {
         requireGranter();
-        var assignment = accounts.assignment(assignmentId);
+        Accounts.Assignment assignment = accounts.assignment(assignmentId);
         if (!assignment.accountId().equals(id)) throw new ApiException("NOT_FOUND", 404, "No such role assignment");
         requireCovers(assignment.scope());
         requireNationalForAdminRole(assignment.roleCode());
@@ -249,40 +254,53 @@ class UserController {
         accounts.unsuspend(id, body.reason(), Caller.access().accountId());
     }
 
-    private void requireReader() {
-        if (Caller.access().grants().stream().noneMatch(g -> READERS.contains(g.roleCode()))) {
-            throw new AccessDeniedException("You may not see accounts");
+    private static boolean holdsAnyRole(Collection<String> roleCodes) {
+        for (Grant grant : Caller.access().grants()) {
+            if (roleCodes.contains(grant.roleCode())) return true;
         }
+        return false;
+    }
+
+    private void requireReader() {
+        if (!holdsAnyRole(READERS)) throw new AccessDeniedException("You may not see accounts");
+    }
+
+    /** True when any reading role of the caller covers the account. */
+    private boolean mayRead(List<Scope> scopes) {
+        for (String role : READERS) {
+            if (covers(role, scopes)) return true;
+        }
+        return false;
     }
 
     private boolean covers(String role, List<Scope> scopes) {
-        var areas = scopes.isEmpty() ? List.of(Scope.NATIONAL) : scopes;
-        return areas.stream().allMatch(scope -> Caller.has(role, scope, org::stateOfRegion));
+        List<Scope> areas = scopes.isEmpty() ? List.of(Scope.NATIONAL) : scopes;
+        for (Scope scope : areas) {
+            if (!Caller.has(role, scope, org)) return false;
+        }
+        return true;
     }
 
     /** An account with no role has no area, so only a national administrator may act on it. */
     private void requireAdminOver(UUID account) {
-        if (Caller.access().grants().stream().noneMatch(g -> g.roleCode().equals("R21"))) {
-            throw new AccessDeniedException("Only R21 may manage accounts");
-        }
-        var scopes = accounts.scopesOf(account);
-        if (scopes.isEmpty()) Caller.require("R21", Scope.NATIONAL, org::stateOfRegion);
-        scopes.forEach(scope -> Caller.require("R21", scope, org::stateOfRegion));
+        if (!holdsAnyRole(List.of("R21"))) throw new AccessDeniedException("Only R21 may manage accounts");
+        List<Scope> scopes = accounts.scopesOf(account);
+        if (scopes.isEmpty()) Caller.require("R21", Scope.NATIONAL, org);
+        for (Scope scope : scopes) Caller.require("R21", scope, org);
     }
 
     private void requireNationalForAdminRole(String roleCode) {
-        if ("R21".equals(roleCode)) Caller.require("R21", Scope.NATIONAL, org::stateOfRegion);
+        if ("R21".equals(roleCode)) Caller.require("R21", Scope.NATIONAL, org);
     }
 
     private void requireGranter() {
-        if (Caller.access().grants().stream().noneMatch(g -> granterRoles.contains(g.roleCode()))) {
-            throw new AccessDeniedException("You may not manage roles");
-        }
+        if (!holdsAnyRole(granterRoles)) throw new AccessDeniedException("You may not manage roles");
     }
 
     private void requireCovers(Scope scope) {
-        if (granterRoles.stream().noneMatch(r -> Caller.has(r, scope, org::stateOfRegion))) {
-            throw new ApiException("OUT_OF_SCOPE", 403, "That area is outside your own");
+        for (String role : granterRoles) {
+            if (Caller.has(role, scope, org)) return;
         }
+        throw new ApiException("OUT_OF_SCOPE", 403, "That area is outside your own");
     }
 }

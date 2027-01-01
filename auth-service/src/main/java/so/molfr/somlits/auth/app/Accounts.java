@@ -4,9 +4,11 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -99,10 +101,10 @@ public class Accounts implements AccountClient, AccessClient {
     public Found findOrCreatePinAccount(UUID personRef, String phone, AccountKind kind) {
         String number = SignIn.phone(phone);
         lockPhone(number);
-        var existing = db.sql("SELECT account_id FROM auth.auth_account WHERE phone = ? AND person_ref = ? AND kind = ?")
+        Optional<UUID> existing = db.sql("SELECT account_id FROM auth.auth_account WHERE phone = ? AND person_ref = ? AND kind = ?")
                 .params(number, personRef, kind.name()).query(UUID.class).optional();
-        return existing.map(id -> new Found(id, false))
-                .orElseGet(() -> new Found(createPinAccount(personRef, number, kind), true));
+        if (existing.isPresent()) return new Found(existing.get(), false);
+        return new Found(createPinAccount(personRef, number, kind), true);
     }
 
     @Override
@@ -252,11 +254,12 @@ public class Accounts implements AccountClient, AccessClient {
     @Transactional
     public UUID grantRegistryRole(UUID accountId, String roleCode, Scope scope) {
         requirePinAccount(accountId);
-        var held = db.sql("""
+        Optional<UUID> held = db.sql("""
                 SELECT assignment_id FROM auth.role_assignment WHERE account_id = ? AND role_code = ?
                   AND scope_level = ? AND scope_code = ? AND revoked_at IS NULL AND valid_to IS NULL""")
                 .params(accountId, roleCode, scope.level().name(), scope.code()).query(UUID.class).optional();
-        return held.orElseGet(() -> grantRole(accountId, roleCode, scope, null, false, null));
+        if (held.isPresent()) return held.get();
+        return grantRole(accountId, roleCode, scope, null, false, null);
     }
 
     /** Locks the account until the transaction ends and returns its kind. A closed one cannot change. */
@@ -296,13 +299,12 @@ public class Accounts implements AccountClient, AccessClient {
 
     /** Region codes are 2 digits and district codes 4. The other code lists are not agreed yet. */
     public static void requireArea(Scope scope) {
-        String form = switch (scope.level()) {
-            case NATIONAL -> "ALL";
-            case STATE -> "[A-Z]{2,5}";
-            case REGION -> "\\d{2}";
-            case DISTRICT -> "\\d{4}";
-            default -> "[A-Za-z0-9-]{1,40}";
-        };
+        String form;
+        if (scope.level() == ScopeLevel.NATIONAL) form = "ALL";
+        else if (scope.level() == ScopeLevel.STATE) form = "[A-Z]{2,5}";
+        else if (scope.level() == ScopeLevel.REGION) form = "\\d{2}";
+        else if (scope.level() == ScopeLevel.DISTRICT) form = "\\d{4}";
+        else form = "[A-Za-z0-9-]{1,40}";
         if (!scope.code().matches(form)) throw new ApiException("BAD_VALUE", 422, "Unknown area code");
     }
 
@@ -350,13 +352,16 @@ public class Accounts implements AccountClient, AccessClient {
         }
         // End dates are checked on every call, not only when loaded.
         boolean active = c.active() && (c.validUntil() == null || now.isBefore(c.validUntil()));
-        return new Access(c.accountId(), active, c.grants().stream()
-                .filter(d -> d.validTo() == null || now.isBefore(d.validTo())).map(Dated::grant).toList());
+        List<Grant> current = new ArrayList<>();
+        for (Dated dated : c.grants()) {
+            if (dated.validTo() == null || now.isBefore(dated.validTo())) current.add(dated.grant());
+        }
+        return new Access(c.accountId(), active, current);
     }
 
     private Cached load(String issuer, String subject, Instant now) {
         boolean own = Tokens.ISSUER.equals(issuer);
-        var sql = "SELECT account_id, status, valid_until FROM auth.auth_account WHERE "
+        String sql = "SELECT account_id, status, valid_until FROM auth.auth_account WHERE "
                 // Our own tokens come from phone and PIN, so they never speak for a staff account (no MFA).
                 + (own ? "account_id = ?::uuid AND kind <> 'STAFF'" : "external_issuer = ? AND external_subject = ?");
         record Row(UUID id, String status, Timestamp until) {}

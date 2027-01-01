@@ -40,7 +40,10 @@ public class CodeListService implements CodeListClient {
 
     @Override
     public boolean isActive(String listName, String code) {
-        return activeItems(listName).stream().anyMatch(i -> i.code().equals(code));
+        for (CodeItem item : activeItems(listName)) {
+            if (item.code().equals(code)) return true;
+        }
+        return false;
     }
 
     private List<CodeItem> query(String sql, Object... params) {
@@ -62,9 +65,13 @@ public class CodeListService implements CodeListClient {
                 .query(Long.class).single() == 0) {
             throw new ApiException("UNKNOWN_LIST", 404, "No such list: " + listName);
         }
-        String before = query(SELECT + " AND code = ?", listName, code).stream().findFirst()
-                .map(i -> json.valueToTree(new Labels(i.labelSo(), i.labelEn(), i.labelAr(), i.active())).toString())
-                .orElse(null);
+        String before = null;
+        List<CodeItem> existing = query(SELECT + " AND code = ?", listName, code);
+        if (!existing.isEmpty()) {
+            CodeItem item = existing.get(0);
+            Labels labels = new Labels(item.labelSo(), item.labelEn(), item.labelAr(), item.active());
+            before = json.valueToTree(labels).toString();
+        }
         db.sql("""
                 INSERT INTO platform.code_item (list_name, code, label_so, label_en, label_ar, active, revision)
                 VALUES (?, ?, ?, ?, ?, ?, nextval('platform.code_revision'))

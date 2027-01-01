@@ -11,15 +11,13 @@ public record Definition(String key, Type type, String defaultValue, String min,
 
     public Object parse(String raw) {
         try {
-            return switch (type) {
-                case BOOLEAN -> {
-                    if (!raw.equals("true") && !raw.equals("false")) throw new IllegalArgumentException();
-                    yield Boolean.valueOf(raw);
-                }
-                case INTEGER -> Integer.valueOf(raw);
-                case DURATION -> Duration.parse(raw);
-                case TEXT -> raw;
-            };
+            if (type == Type.BOOLEAN) {
+                if (!raw.equals("true") && !raw.equals("false")) throw new IllegalArgumentException();
+                return Boolean.valueOf(raw);
+            }
+            if (type == Type.INTEGER) return Integer.valueOf(raw);
+            if (type == Type.DURATION) return Duration.parse(raw);
+            return raw;
         } catch (RuntimeException e) {
             throw new ApiException("BAD_VALUE", 422, key + " needs a " + type + " value");
         }

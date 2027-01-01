@@ -18,7 +18,7 @@ public class PlatformConfig {
 
     /** A client for another SOMLITS service: short timeouts and the shared internal key. */
     public static RestClient serviceClient(String baseUrl, String internalKey) {
-        var factory = new SimpleClientHttpRequestFactory();
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(2));
         factory.setReadTimeout(Duration.ofSeconds(2));
         return RestClient.builder().baseUrl(baseUrl).requestFactory(factory)

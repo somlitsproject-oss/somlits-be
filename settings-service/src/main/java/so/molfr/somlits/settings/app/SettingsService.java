@@ -4,11 +4,12 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -87,8 +88,8 @@ public class SettingsService implements SettingsClient {
         Instant now = clock.instant();
         Cached c = cache.get(key);
         if (c != null && !now.isBefore(c.loaded()) && now.isBefore(c.loaded().plus(CACHE))) return c;
-        Map<String, String> values = openValues(key).stream()
-                .collect(Collectors.toMap(v -> v.scopeLevel() + ":" + v.scopeCode(), Value::value));
+        Map<String, String> values = new HashMap<>();
+        for (Value open : openValues(key)) values.put(open.scopeLevel() + ":" + open.scopeCode(), open.value());
         c = new Cached(definition(key), values, now);
         cache.put(key, c);
         return c;
@@ -114,8 +115,11 @@ public class SettingsService implements SettingsClient {
     }
 
     public List<Setting> all() {
-        return db.sql("SELECT key FROM platform.setting_definition ORDER BY key").query(String.class).list()
-                .stream().map(k -> new Setting(definition(k), openValues(k))).toList();
+        List<String> keys = db.sql("SELECT key FROM platform.setting_definition ORDER BY key")
+                .query(String.class).list();
+        List<Setting> settings = new ArrayList<>();
+        for (String key : keys) settings.add(new Setting(definition(key), openValues(key)));
+        return settings;
     }
 
     public List<History> history(String key) {
@@ -183,9 +187,14 @@ public class SettingsService implements SettingsClient {
     public void remove(String key, Scope scope, String reason, int expectedVersion) {
         definition(key);
         if (reason == null || reason.isBlank()) throw new ApiException("REASON_REQUIRED", 422, "Give a reason");
-        Value open = openValues(key).stream()
-                .filter(v -> v.scopeLevel().equals(scope.level().name()) && v.scopeCode().equals(scope.code()))
-                .findFirst().orElseThrow(() -> new ApiException("NOT_SET", 404, "No value is set for that area"));
+        Value open = null;
+        for (Value value : openValues(key)) {
+            if (value.scopeLevel().equals(scope.level().name()) && value.scopeCode().equals(scope.code())) {
+                open = value;
+                break;
+            }
+        }
+        if (open == null) throw new ApiException("NOT_SET", 404, "No value is set for that area");
         if (open.version() != expectedVersion || db.sql("""
                 UPDATE platform.setting_value SET valid_to = ?
                 WHERE key = ? AND scope_level = ? AND scope_code = ? AND version = ? AND valid_to IS NULL""")

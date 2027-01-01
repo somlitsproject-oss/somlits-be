@@ -121,7 +121,7 @@ public class SignIn {
                 RETURNING challenge_id, code_hash""")
                 .params(phone, now, settings.get(Key.OTP_MAX_ATTEMPTS))
                 .query((rs, i) -> new Challenge(rs.getObject(1, UUID.class), rs.getString(2)))
-                .optional().orElseThrow(SignIn::badCode);
+                .optional().orElseThrow(() -> badCode());
         if (code == null || !Secrets.same(c.hash(), secrets.keyed(code))) throw badCode();
         String ticket = secrets.token();
         int used = db.sql("""
@@ -149,9 +149,9 @@ public class SignIn {
             String phone = db.sql("""
                     UPDATE auth.otp_challenge SET ticket_hash = NULL
                     WHERE ticket_hash = ? AND ticket_expires > ? RETURNING phone""")
-                    .params(secrets.keyed(ticket), now).query(String.class).optional().orElseThrow(SignIn::badCode);
+                    .params(secrets.keyed(ticket), now).query(String.class).optional().orElseThrow(() -> badCode());
             UUID account = db.sql("UPDATE auth.auth_account SET pin_hash = ? WHERE phone = ? RETURNING account_id")
-                    .params(hash, phone).query(UUID.class).optional().orElseThrow(SignIn::badCredentials);
+                    .params(hash, phone).query(UUID.class).optional().orElseThrow(() -> badCredentials());
             db.sql("UPDATE auth.refresh_token SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL")
                     .params(now, account).update();
             db.sql("""
@@ -251,7 +251,7 @@ public class SignIn {
         }
         boolean right = secrets.pinMatches(pin == null ? "" : pin, account == null ? null : account.pinHash());
         if (!right) {
-            var failed = AuditEvent.of("SIGN_IN").outcome(Outcome.FAILED);
+            AuditEvent.Builder failed = AuditEvent.of("SIGN_IN").outcome(Outcome.FAILED);
             if (account != null) failed.record("ACCOUNT", account.id());
             audit.recordAlways(failed.build());
             if (attempt.count() == max) countLock(phone, account, now);
@@ -345,7 +345,7 @@ public class SignIn {
     }
 
     private void denied(Account account) {
-        var event = AuditEvent.of("SIGN_IN").outcome(Outcome.DENIED);
+        AuditEvent.Builder event = AuditEvent.of("SIGN_IN").outcome(Outcome.DENIED);
         if (account != null) event.record("ACCOUNT", account.id());
         audit.recordAlways(event.build());
     }

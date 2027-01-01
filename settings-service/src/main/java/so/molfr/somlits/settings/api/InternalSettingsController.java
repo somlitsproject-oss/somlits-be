@@ -1,5 +1,7 @@
 package so.molfr.somlits.settings.api;
 
+import java.util.Optional;
+import java.util.UUID;
 import so.molfr.somlits.common.ApiException;
 import java.util.HashMap;
 import java.util.Map;
@@ -30,15 +32,18 @@ class InternalSettingsController {
 
     @GetMapping("/internal/regions/{region}/state")
     Map<String, String> state(@PathVariable String region) {
-        var body = new HashMap<String, String>();
+        Map<String, String> body = new HashMap<>();
         body.put("state", org.stateOfRegion(region).orElse(null));
         return body;
     }
 
     @GetMapping("/internal/districts/{district}/office")
     Map<String, String> office(@PathVariable String district) {
-        var body = new HashMap<String, String>();
-        body.put("office", org.officeFor(district).map(Object::toString).orElse(null));
+        Map<String, String> body = new HashMap<>();
+        String office = null;
+        Optional<UUID> officeId = org.officeFor(district);
+        if (officeId.isPresent()) office = officeId.get().toString();
+        body.put("office", office);
         return body;
     }
 }

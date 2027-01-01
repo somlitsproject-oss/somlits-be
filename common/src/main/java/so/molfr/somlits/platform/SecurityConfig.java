@@ -25,6 +25,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import so.molfr.somlits.security.Access;
 import so.molfr.somlits.security.AccessClient;
 import so.molfr.somlits.security.CallerToken;
+import so.molfr.somlits.security.Grant;
 
 /** Deny by default. The token proves who you are; SOMLITS tables decide what you may do. */
 @Configuration
@@ -35,8 +36,11 @@ class SecurityConfig {
                               ObjectProvider<StaffIssuer> staff, Problems problems) throws Exception {
         Map<String, AuthenticationManager> issuers = new HashMap<>();
         issuers.put(OwnTokens.ISSUER, manager(tokens.decoder(), converter(access, false)));
-        staff.forEach(s -> issuers.put(s.issuer(), manager(s.decoder(), converter(access, true))));
-        var resolver = new JwtIssuerAuthenticationManagerResolver(issuers::get);
+        for (StaffIssuer staffIssuer : staff) {
+            issuers.put(staffIssuer.issuer(), manager(staffIssuer.decoder(), converter(access, true)));
+        }
+        JwtIssuerAuthenticationManagerResolver resolver =
+                new JwtIssuerAuthenticationManagerResolver(issuer -> issuers.get(issuer));
 
         return http
                 .csrf(c -> c.disable()) // bearer tokens only, no cookies
@@ -61,9 +65,9 @@ class SecurityConfig {
 
     private static AuthenticationManager manager(JwtDecoder decoder,
                                                  Converter<Jwt, AbstractAuthenticationToken> converter) {
-        var provider = new JwtAuthenticationProvider(decoder);
+        JwtAuthenticationProvider provider = new JwtAuthenticationProvider(decoder);
         provider.setJwtAuthenticationConverter(converter);
-        return provider::authenticate;
+        return authentication -> provider.authenticate(authentication);
     }
 
     private static Converter<Jwt, AbstractAuthenticationToken> converter(AccessClient client, boolean staff) {
@@ -81,7 +85,9 @@ class SecurityConfig {
             List<GrantedAuthority> authorities = new ArrayList<>();
             if (access.active()) {
                 authorities.add(new SimpleGrantedAuthority("ACTIVE"));
-                access.grants().forEach(g -> authorities.add(new SimpleGrantedAuthority("ROLE_" + g.roleCode())));
+                for (Grant grant : access.grants()) {
+                    authorities.add(new SimpleGrantedAuthority("ROLE_" + grant.roleCode()));
+                }
             }
             return new CallerToken(jwt, authorities, access);
         };

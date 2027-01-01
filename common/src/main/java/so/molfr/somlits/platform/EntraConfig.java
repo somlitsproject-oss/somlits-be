@@ -15,7 +15,7 @@ class EntraConfig {
     StaffIssuer entraIssuer(@Value("${somlits.auth.entra.issuer}") String issuer,
                             @Value("${somlits.auth.entra.jwk-set-uri}") String jwkSetUri,
                             @Value("${somlits.auth.entra.audience}") String audience, Clock clock) {
-        var decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri).build();
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri).build();
         decoder.setJwtValidator(OwnTokens.validator(issuer, audience, clock));
         return new StaffIssuer(issuer, decoder);
     }

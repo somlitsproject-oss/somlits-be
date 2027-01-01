@@ -27,7 +27,7 @@ public class Secrets {
     }
 
     public String digits(int length) {
-        var s = new StringBuilder();
+        StringBuilder s = new StringBuilder();
         for (int i = 0; i < length; i++) s.append(random.nextInt(10));
         return s.toString();
     }

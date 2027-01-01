@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -107,7 +108,7 @@ public class ChainService {
         boolean mine = db.sql("SELECT pg_try_advisory_xact_lock(hashtext('audit.seal'))")
                 .query(Boolean.class).single();
         if (!mine) return new Sealed(0, 0);
-        var pending = db.sql(WAITING)
+        List<Row> pending = db.sql(WAITING)
                 .query((rs, i) -> new Row(rs.getLong(1), // here the row's number is its event_no
                         rs.getObject(4) != null || rs.getString(5) == null ? null : rs.getObject(3, UUID.class),
                         rs.getTimestamp(2).toInstant(), null, null, fields(rs, 5)))
@@ -120,16 +121,17 @@ public class ChainService {
                 .optional().orElse(new Tail(0, new byte[32]));
         long chainNo = tail.chainNo();
         byte[] previous = tail.hash();
-        var links = new ArrayList<Object[]>(pending.size());
-        var done = new ArrayList<Object[]>(pending.size());
+        List<Object[]> links = new ArrayList<>(pending.size());
+        List<Object[]> done = new ArrayList<>(pending.size());
         Timestamp now = Timestamp.from(clock.instant());
-        var seen = new HashSet<UUID>();
+        Set<UUID> seen = new HashSet<>();
         for (Row row : pending) {
             done.add(new Object[] {row.chainNo()});
             // Already sealed, queued twice, or no such entry: sealing it would fail and block everything behind it.
             if (row.entryId() == null || !seen.add(row.entryId())) continue;
             byte[] hash = ChainHash.of(key, previous, row.fields());
-            links.add(new Object[] {++chainNo, row.entryId(), Timestamp.from(row.occurredAt()), ChainHash.VERSION,
+            chainNo++;
+            links.add(new Object[] {chainNo, row.entryId(), Timestamp.from(row.occurredAt()), ChainHash.VERSION,
                     previous, hash, now});
             previous = hash;
         }
@@ -144,7 +146,7 @@ public class ChainService {
     }
 
     private static List<String> fields(java.sql.ResultSet rs, int first) throws java.sql.SQLException {
-        var list = new ArrayList<String>(FIELDS);
+        List<String> list = new ArrayList<>(FIELDS);
         for (int i = 0; i < FIELDS; i++) list.add(rs.getString(first + i));
         return list;
     }
@@ -153,22 +155,22 @@ public class ChainService {
     @Scheduled(cron = "0 30 * * * *") // hourly
     @Transactional
     public void anchor() {
-        db.sql("SELECT chain_no, hash FROM audit.audit_chain ORDER BY chain_no DESC LIMIT 1")
+        Optional<String> tail = db.sql("SELECT chain_no, hash FROM audit.audit_chain ORDER BY chain_no DESC LIMIT 1")
                 .query((rs, i) -> rs.getLong(1) + " " + HexFormat.of().formatHex(rs.getBytes(2)))
-                .optional().ifPresent(line -> {
-                    try {
-                        // shortcut: a local file; production needs storage that cannot be overwritten.
-                        Files.writeString(anchorFile, line + "\n", StandardOpenOption.CREATE,
-                                StandardOpenOption.APPEND);
-                    } catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                    String[] parts = line.split(" ");
-                    db.sql("INSERT INTO audit.audit_anchor (anchored_at, chain_no, hash, location) VALUES (?, ?, ?, ?)")
-                            .params(Timestamp.from(clock.instant()), Long.parseLong(parts[0]),
-                                    HexFormat.of().parseHex(parts[1]), anchorFile.toString())
-                            .update();
-                });
+                .optional();
+        if (tail.isEmpty()) return;
+        String line = tail.get();
+        try {
+            // shortcut: a local file; production needs storage that cannot be overwritten.
+            Files.writeString(anchorFile, line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        String[] parts = line.split(" ");
+        db.sql("INSERT INTO audit.audit_anchor (anchored_at, chain_no, hash, location) VALUES (?, ?, ?, ?)")
+                .params(Timestamp.from(clock.instant()), Long.parseLong(parts[0]),
+                        HexFormat.of().parseHex(parts[1]), anchorFile.toString())
+                .update();
     }
 
     @Scheduled(cron = "0 0 1 * * SUN")
@@ -205,13 +207,13 @@ public class ChainService {
         long last = from;
         byte[] previous = new byte[32];
         if (from > 0) {
-            var start = db.sql("SELECT hash FROM audit.audit_chain WHERE chain_no = ?").param(from)
+            Optional<byte[]> start = db.sql("SELECT hash FROM audit.audit_chain WHERE chain_no = ?").param(from)
                     .query((rs, i) -> rs.getBytes(1)).optional();
             if (start.isEmpty()) return broken(0, from, "A chain row is missing");
             previous = start.get();
         }
         while (true) {
-            var rows = db.sql("SELECT c.chain_no, c.prev_hash, c.hash, " + COLUMNS + " " + """
+            List<Row> rows = db.sql("SELECT c.chain_no, c.prev_hash, c.hash, " + COLUMNS + " " + """
                      FROM audit.audit_chain c
                      LEFT JOIN audit.audit_entry e ON e.entry_id = c.entry_id AND e.occurred_at = c.occurred_at
                      WHERE c.chain_no > ? ORDER BY c.chain_no LIMIT\s""" + BATCH)
@@ -231,17 +233,18 @@ public class ChainService {
             }
         }
         // The anchors noted in the database must match the chain, and their copy outside it must still be there.
-        var lost = db.sql("""
+        Optional<Long> lost = db.sql("""
                 SELECT a.chain_no FROM audit.audit_anchor a WHERE NOT EXISTS (
                   SELECT 1 FROM audit.audit_chain c WHERE c.chain_no = a.chain_no AND c.hash = a.hash)
                 ORDER BY a.chain_no LIMIT 1""").query(Long.class).optional();
         if (lost.isPresent()) return broken(last, lost.get(), "An anchored row is missing or was rebuilt");
         // Read the notes before the file: anchor() writes the file first, so a running anchor cannot look like a loss.
-        var noted = db.sql("SELECT chain_no, hash FROM audit.audit_anchor WHERE location = ?")
+        List<String> noted = db.sql("SELECT chain_no, hash FROM audit.audit_anchor WHERE location = ?")
                 .param(anchorFile.toString())
                 .query((rs, i) -> rs.getLong(1) + " " + HexFormat.of().formatHex(rs.getBytes(2))).list();
         try {
-            var lines = Files.exists(anchorFile) ? Files.readAllLines(anchorFile) : List.<String>of();
+            List<String> lines = new ArrayList<>();
+            if (Files.exists(anchorFile)) lines = Files.readAllLines(anchorFile);
             if (!new HashSet<>(lines).containsAll(noted)) {
                 return broken(last, null, "The anchor file is missing or has been shortened");
             }
@@ -293,16 +296,17 @@ public class ChainService {
      * signed time means an old result written again does not become the newest.
      */
     public Check lastCheck() {
-        try (var rows = db.sql("SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
+        Optional<Check> newest = db.sql("SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
                         + "ORDER BY checked_at DESC, check_no DESC")
-                .query((rs, i) -> {
-                    var check = new Check(rs.getTimestamp(1).toInstant(), rs.getBoolean(2), rs.getLong(3),
-                            rs.getObject(4, Long.class), rs.getString(5));
-                    return MessageDigest.isEqual(signature(check), rs.getBytes(6)) ? Optional.of(check)
-                            : Optional.<Check>empty();
-                }).stream()) {
-            return rows.flatMap(Optional::stream).findFirst().orElse(null);
-        }
+                .query(rs -> {
+                    while (rs.next()) {
+                        Check check = new Check(rs.getTimestamp(1).toInstant(), rs.getBoolean(2), rs.getLong(3),
+                                rs.getObject(4, Long.class), rs.getString(5));
+                        if (MessageDigest.isEqual(signature(check), rs.getBytes(6))) return Optional.of(check);
+                    }
+                    return Optional.<Check>empty(); // the database call may not return null
+                });
+        return newest.orElse(null);
     }
 
     public long lastSealed() {
@@ -310,7 +314,7 @@ public class ChainService {
     }
 
     public List<String> warnings() {
-        var warnings = new ArrayList<String>();
+        List<String> warnings = new ArrayList<>();
         if (db.sql(LATE).query(Long.class).single() > 0) {
             warnings.add("Entries have waited over 1 minute to be sealed");
         }
@@ -329,6 +333,6 @@ public class ChainService {
 
     @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT1M")
     void warn() {
-        warnings().forEach(log::warn);
+        for (String warning : warnings()) log.warn(warning);
     }
 }

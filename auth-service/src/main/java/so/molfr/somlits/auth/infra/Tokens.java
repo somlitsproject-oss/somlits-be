@@ -32,7 +32,7 @@ public class Tokens {
 
     Tokens(OwnTokens own, @Value("${somlits.auth.token-private-key}") String base64Key, Clock clock) {
         try {
-            var signing = (RSAPrivateKey) KeyFactory.getInstance("RSA")
+            RSAPrivateKey signing = (RSAPrivateKey) KeyFactory.getInstance("RSA")
                     .generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(base64Key)));
             // A pair that does not match would sign tokens that nobody accepts.
             if (!signing.getModulus().equals(own.key().getModulus())) {
@@ -48,7 +48,7 @@ public class Tokens {
 
     public String access(UUID accountId, UUID sessionId, Duration life) {
         Instant now = clock.instant();
-        var claims = JwtClaimsSet.builder().issuer(ISSUER).subject(accountId.toString())
+        JwtClaimsSet claims = JwtClaimsSet.builder().issuer(ISSUER).subject(accountId.toString())
                 .audience(List.of(OwnTokens.AUDIENCE)).issuedAt(now).expiresAt(now.plus(life))
                 .claim("sid", sessionId.toString()).build();
         return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(SignatureAlgorithm.RS256).build(), claims))

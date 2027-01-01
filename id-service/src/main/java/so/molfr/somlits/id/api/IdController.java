@@ -1,6 +1,5 @@
 package so.molfr.somlits.id.api;
 
-import java.util.Arrays;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -33,7 +32,7 @@ class IdController {
             throw new ApiException("MISSING_ACTOR", 400, "issuedBy must say who the number is for, 1 to 200 characters");
         }
         IdKind kind = kind(body.kind());
-        var result = issueId.issueResult(kind, new IdScope(body.region(), body.district(), body.country()),
+        IssueId.Result result = issueId.issueResult(kind, new IdScope(body.region(), body.district(), body.country()),
                 key, by);
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .body(new IdResponse(kind.name(), result.value()));
@@ -46,7 +45,9 @@ class IdController {
     }
 
     private static IdKind kind(String name) {
-        return Arrays.stream(IdKind.values()).filter(k -> k.name().equals(name)).findFirst()
-                .orElseThrow(() -> new ApiException("UNKNOWN_KIND", 400, "Kind is not in the list"));
+        for (IdKind kind : IdKind.values()) {
+            if (kind.name().equals(name)) return kind;
+        }
+        throw new ApiException("UNKNOWN_KIND", 400, "Kind is not in the list");
     }
 }
