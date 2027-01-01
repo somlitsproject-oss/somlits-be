@@ -32,7 +32,8 @@ public final class TestDatabase {
                 "SOMLITS_DB_OWNER", "postgres", "SOMLITS_DB_OWNER_PASSWORD", "postgres",
                 "SOMLITS_TOKEN_PUBLIC_KEY", DEV_PUBLIC_KEY, "SOMLITS_TOKEN_PRIVATE_KEY", DEV_PRIVATE_KEY,
                 "SOMLITS_PIN_PEPPER", "local-only-pin-pepper-not-for-production-x",
-                "SOMLITS_INTERNAL_KEY", "local-only-internal-key-not-for-production");
+                "SOMLITS_INTERNAL_KEY", "local-only-internal-key-not-for-production",
+                "SOMLITS_AUDIT_CHAIN_KEY", "local-only-audit-chain-key-not-for-production");
     }
 
     public static JdbcTemplate admin() {

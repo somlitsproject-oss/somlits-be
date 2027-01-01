@@ -2,6 +2,7 @@ package so.molfr.somlits.audit.svc.app;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -9,6 +10,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
@@ -43,10 +45,13 @@ public class ChainService {
     private final JdbcClient db;
     private final Clock clock;
     private final Path anchorFile;
-    private volatile Check lastCheck;
+    private final byte[] key;
 
     ChainService(JdbcClient db, Clock clock,
-                 @Value("${somlits.audit.anchor-file:audit-anchor.log}") Path anchorFile) {
+                 @Value("${somlits.audit.anchor-file:audit-anchor.log}") Path anchorFile,
+                 @Value("${somlits.audit.chain-key}") String chainKey) {
+        if (chainKey.length() < 32) throw new IllegalStateException("somlits.audit.chain-key needs 32 characters");
+        this.key = chainKey.getBytes(StandardCharsets.UTF_8);
         this.db = db;
         this.clock = clock;
         this.anchorFile = anchorFile;
@@ -75,7 +80,7 @@ public class ChainService {
         long chainNo = tail.chainNo();
         byte[] previous = tail.hash();
         for (Row row : pending) {
-            byte[] hash = ChainHash.of(previous, row.fields());
+            byte[] hash = ChainHash.of(key, previous, row.fields());
             db.sql("""
                     INSERT INTO audit.audit_chain (chain_no, entry_id, occurred_at, version, prev_hash, hash, sealed_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)""")
@@ -95,7 +100,7 @@ public class ChainService {
     }
 
     /** Keeps a copy of the chain tail outside the table it protects. */
-    @Scheduled(cron = "0 30 0 * * *")
+    @Scheduled(cron = "0 30 * * * *") // hourly
     @Transactional
     public void anchor() {
         db.sql("SELECT chain_no, hash FROM audit.audit_chain ORDER BY chain_no DESC LIMIT 1")
@@ -118,9 +123,18 @@ public class ChainService {
 
     @Scheduled(cron = "0 0 1 * * *")
     public Check verify() {
-        Check result = check();
+        Check result;
+        try {
+            result = check();
+        } catch (RuntimeException e) {
+            log.error("The audit chain check could not run", e);
+            result = broken(0, null, "The check could not run: " + e.getClass().getSimpleName());
+        }
         if (!result.ok()) log.error("AUDIT CHAIN BROKEN at {}: {}", result.brokenAt(), result.problem());
-        lastCheck = result;
+        db.sql("INSERT INTO audit.audit_check (checked_at, ok, checked_through, broken_at, problem) VALUES (?, ?, ?, ?, ?)")
+                .params(Arrays.asList(Timestamp.from(result.checkedAt()), result.ok(), result.checkedThrough(),
+                        result.brokenAt(), result.problem()))
+                .update();
         return result;
     }
 
@@ -140,12 +154,22 @@ public class ChainService {
                 if (row.chainNo() != last + 1) return broken(last, last + 1, "A chain row is missing");
                 if (row.fields().get(0) == null) return broken(last, row.chainNo(), "The entry was removed");
                 if (!java.util.Arrays.equals(previous, row.previous())
-                        || !java.util.Arrays.equals(ChainHash.of(previous, row.fields()), row.hash())) {
+                        || !java.util.Arrays.equals(ChainHash.of(key, previous, row.fields()), row.hash())) {
                     return broken(last, row.chainNo(), "The entry was changed");
                 }
                 last = row.chainNo();
                 previous = row.hash();
             }
+        }
+        // The anchors noted in the database must match the chain, and their copy outside it must still be there.
+        var lost = db.sql("""
+                SELECT a.chain_no FROM audit.audit_anchor a WHERE NOT EXISTS (
+                  SELECT 1 FROM audit.audit_chain c WHERE c.chain_no = a.chain_no AND c.hash = a.hash)
+                ORDER BY a.chain_no LIMIT 1""").query(Long.class).optional();
+        if (lost.isPresent()) return broken(last, lost.get(), "An anchored row is missing or was rebuilt");
+        if (!Files.exists(anchorFile) && db.sql("SELECT count(*) FROM audit.audit_anchor WHERE location = ?")
+                .param(anchorFile.toString()).query(Long.class).single() > 0) {
+            return broken(last, null, "The anchor file is missing");
         }
         try {
             if (Files.exists(anchorFile)) {
@@ -160,15 +184,30 @@ public class ChainService {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+        // One statement, so an entry moving from the queue to the chain meanwhile is not reported.
+        long outside = db.sql("""
+                SELECT count(*) FROM audit.audit_entry e
+                WHERE NOT EXISTS (SELECT 1 FROM audit.audit_chain c
+                                  WHERE c.entry_id = e.entry_id AND c.occurred_at = e.occurred_at)
+                  AND NOT EXISTS (SELECT 1 FROM audit.audit_pending p
+                                  WHERE p.entry_id = e.entry_id AND p.occurred_at = e.occurred_at)""")
+                .query(Long.class).single();
+        if (outside > 0) {
+            return broken(last, null, outside + " entries are outside the chain: "
+                    + "added directly, or removed from the sealing queue");
+        }
         return new Check(clock.instant(), true, last, null, null);
     }
 
-    private Check broken(long through, long at, String problem) {
+    private Check broken(long through, Long at, String problem) {
         return new Check(clock.instant(), false, through, at, problem);
     }
 
     public Check lastCheck() {
-        return lastCheck;
+        return db.sql("SELECT checked_at, ok, checked_through, broken_at, problem FROM audit.audit_check ORDER BY check_no DESC LIMIT 1")
+                .query((rs, i) -> new Check(rs.getTimestamp(1).toInstant(), rs.getBoolean(2), rs.getLong(3),
+                        rs.getObject(4, Long.class), rs.getString(5)))
+                .optional().orElse(null);
     }
 
     public long lastSealed() {
@@ -186,6 +225,13 @@ public class ChainService {
         if (db.sql("SELECT count(*) FROM audit.audit_entry_default").query(Long.class).single() > 0) {
             warnings.add("The default partition has rows; add monthly partitions");
         }
+        Check check = lastCheck();
+        if (check != null && !check.ok()) warnings.add("The last chain check failed: " + check.problem());
+        long refused = db.sql("""
+                SELECT count(*) FROM audit.audit_refused r
+                WHERE NOT EXISTS (SELECT 1 FROM audit.audit_entry_id i WHERE i.entry_id = r.entry_id)""")
+                .query(Long.class).single();
+        if (refused > 0) warnings.add(refused + " entries were refused and are still waiting to be delivered");
         return warnings;
     }
 

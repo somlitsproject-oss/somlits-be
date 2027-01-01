@@ -2,20 +2,23 @@ package so.molfr.somlits.audit.svc.domain;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Format version 1. Each field is "length:utf8"; a missing field is "-", so it differs from an
+ * Format version 2: HMAC-SHA256 with a secret key, so the chain cannot be rebuilt from the database alone.
+ * (Version 1 had no key and was dropped before any live data.) Each field is "length:utf8"; a missing field is "-", so it differs from an
  * empty one and ("ab","c") differs from ("a","bc"). Never change this: old hashes must rebuild.
  */
 public final class ChainHash {
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
 
     private ChainHash() {}
 
-    public static byte[] of(byte[] previous, List<String> fields) {
+    public static byte[] of(byte[] key, byte[] previous, List<String> fields) {
         var out = new ByteArrayOutputStream();
         out.writeBytes(previous);
         for (String f : fields) {
@@ -28,8 +31,10 @@ public final class ChainHash {
             out.writeBytes(b);
         }
         try {
-            return MessageDigest.getInstance("SHA-256").digest(out.toByteArray());
-        } catch (NoSuchAlgorithmException e) {
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return mac.doFinal(out.toByteArray());
+        } catch (NoSuchAlgorithmException | InvalidKeyException e) {
             throw new IllegalStateException(e);
         }
     }

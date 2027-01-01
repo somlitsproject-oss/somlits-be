@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.util.Arrays;
+import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
@@ -53,6 +54,12 @@ public class AuditWriter implements AuditSink {
                 .update();
         db.sql("INSERT INTO audit.audit_pending (event_no, entry_id, occurred_at) VALUES (?, ?, ?)")
                 .params(eventNo, e.entryId(), Timestamp.from(e.occurredAt())).update();
+    }
+
+    /** Only the id and the reason: the refused content may be personal data. */
+    public void refused(UUID entryId, String problem) {
+        db.sql("INSERT INTO audit.audit_refused (entry_id, problem) VALUES (?, ?) ON CONFLICT DO NOTHING")
+                .params(entryId, problem).update();
     }
 
     /** PostgreSQL cannot store NUL in text. */

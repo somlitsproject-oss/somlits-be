@@ -1,5 +1,6 @@
 package so.molfr.somlits.audit.svc;
 
+import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -43,7 +44,8 @@ class AuditTest extends ServiceTest {
 
     @Override
     protected String tables() {
-        return "audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain, audit.audit_anchor";
+        return "audit.audit_entry, audit.audit_entry_id, audit.audit_pending, audit.audit_chain, audit.audit_anchor, "
+                + "audit.audit_check, audit.audit_refused";
     }
 
     @BeforeEach
@@ -217,5 +219,73 @@ class AuditTest extends ServiceTest {
 
         assertEquals(403, call("GET", "/v1/audit-entries?recordId=x", staff(null, null).token(), null).status());
         assertEquals(1, count("SELECT count(*) FROM audit.audit_entry WHERE action = 'ACCESS_DENIED' AND outcome = 'DENIED'"));
+    }
+
+    private static final String FORGE = "INSERT INTO audit.audit_entry (entry_id, event_no, occurred_at, action, outcome, "
+            + "actor_label, channel, correlation_id) VALUES (gen_random_uuid(), 999999, now() - interval '30 days', "
+            + "'APPROVAL', 'SUCCESS', 'forged', 'WEB', 'x')";
+
+    private void sealedTrail() {
+        clear();
+        audit.record(event("one"));
+        chain.seal();
+        assertTrue(chain.verify().ok());
+    }
+
+    @Test @Req({"NFR-13", "US-AUD-01"})
+    void anEntryPutInDirectlyIsFound() {
+        sealedTrail();
+        audit.record(event("still-waiting"));
+        assertTrue(chain.verify().ok()); // waiting to be sealed is normal
+        app.execute(FORGE);
+        var result = chain.verify();
+        assertFalse(result.ok());
+        assertTrue(result.problem().contains("outside the chain"), result.problem());
+    }
+
+    @Test @Req({"NFR-13", "US-AUD-01"})
+    void anEntryTakenOutOfTheSealingQueueIsFound() {
+        sealedTrail();
+        audit.record(event("dropped"));
+        app.execute("DELETE FROM audit.audit_pending");
+        assertFalse(chain.verify().ok());
+    }
+
+    @Test @Req("NFR-13")
+    void aMissingAnchorFileIsReported() throws Exception {
+        sealedTrail();
+        chain.anchor();
+        assertTrue(chain.verify().ok());
+        java.nio.file.Files.delete(java.nio.file.Path.of("target/audit-anchor.log"));
+        var result = chain.verify();
+        assertFalse(result.ok());
+        assertTrue(result.problem().contains("anchor file"), result.problem());
+    }
+
+    @Test @Req("NFR-13")
+    void aFailedCheckIsKeptAndShownAsAWarning() {
+        sealedTrail();
+        app.execute(FORGE);
+        chain.verify();
+        assertEquals(1, count("SELECT count(*) FROM audit.audit_check WHERE NOT ok"));
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.contains("last chain check failed")),
+                chain.warnings().toString());
+    }
+
+    @Test @Req("FR-UR-105")
+    void aRefusedEntryIsReportedUntilItArrives() throws Exception {
+        var sent = new java.util.LinkedHashMap<String, Object>(Map.of("entryId", UUID.randomUUID().toString(),
+                "occurredAt", clock.instant().toString(), "action", "TEST", "outcome", "SUCCESS",
+                "actorLabel", "SYSTEM", "channel", "SYSTEM", "correlationId", "c-3",
+                "newValue", "{\"phone\":\"+252610000001\"}"));
+        String key = "local-only-internal-key-not-for-production";
+        for (int i = 0; i < 2; i++) {
+            assertEquals(422, call("POST", "/internal/audit", null, sent, "X-Internal-Key", key).status());
+        }
+        assertTrue(chain.warnings().stream().anyMatch(w -> w.startsWith("1 entries were refused")),
+                chain.warnings().toString());
+        sent.remove("newValue");
+        assertEquals(204, call("POST", "/internal/audit", null, sent, "X-Internal-Key", key).status());
+        assertTrue(chain.warnings().stream().noneMatch(w -> w.contains("refused")));
     }
 }

@@ -20,6 +20,7 @@ somlits:
     auth: ${SOMLITS_AUTH_URL:http://localhost:8082}
   audit:
     local: true                      # this service is the trail itself
+    chain-key: ${SOMLITS_AUDIT_CHAIN_KEY}  # seals the chain; keep it out of the database
   auth:
     token-public-key: ${SOMLITS_TOKEN_PUBLIC_KEY}
     # entra:
