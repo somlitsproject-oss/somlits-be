@@ -38,7 +38,9 @@ class Problems {
     }
 
     void record(HttpServletRequest request) {
+        // A phone number in the address would make audit refuse the entry, so hide it first.
+        String uri = request.getRequestURI().replaceAll("(\\+|%2[Bb])\\d{8,}", "+hidden");
         audit.recordAlways(AuditEvent.of("ACCESS_DENIED").outcome(AuditEvent.Outcome.DENIED)
-                .record("ENDPOINT", request.getMethod() + " " + request.getRequestURI()).build());
+                .record("ENDPOINT", request.getMethod() + " " + uri).build());
     }
 }

@@ -47,6 +47,7 @@ public class AuditRecorder implements AuditClient {
     private AuditEvent complete(AuditEvent e) {
         try {
             PersonalData.refuse(e.oldValue(), e.newValue(), e.reason(), e.recordId(), e.actorLabel());
+            PersonalData.refuseInText(e.reason());
         } catch (IllegalArgumentException refused) {
             throw new ApiException("PERSONAL_DATA", 422, refused.getMessage());
         }
