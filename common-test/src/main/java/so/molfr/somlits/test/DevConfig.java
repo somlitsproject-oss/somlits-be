@@ -2,9 +2,12 @@ package so.molfr.somlits.test;
 
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.media.StringSchema;
+import io.swagger.v3.oas.models.parameters.HeaderParameter;
 import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.oas.models.security.SecurityScheme;
 import java.time.Clock;
+import org.springdoc.core.customizers.OpenApiCustomizer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -26,6 +29,18 @@ public class DevConfig {
                 .components(new Components().addSecuritySchemes("token",
                         new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer")))
                 .addSecurityItem(new SecurityRequirement().addList("token"));
+    }
+
+    /** /internal calls are refused without the shared key, so Swagger shows it, filled with the dev value. */
+    @Bean
+    public OpenApiCustomizer internalKeyField(@Value("${somlits.internal-key}") String key) {
+        return api -> api.getPaths().forEach((path, item) -> {
+            if (path.startsWith("/internal/")) {
+                item.readOperations().forEach(operation -> operation.addParametersItem(
+                        new HeaderParameter().name("X-Internal-Key").required(true)
+                                .schema(new StringSchema()._default(key))));
+            }
+        });
     }
 
     @Bean
