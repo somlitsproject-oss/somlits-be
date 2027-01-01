@@ -87,8 +87,10 @@ class IdTest extends ServiceTest {
         var tablet = Map.of("kind", "TABLET", "issuedBy", "x");
         assertEquals(401, call("POST", "/internal/ids", null, tablet, "Idempotency-Key", "p1").status());
         assertEquals(401, call("POST", "/internal/ids", admin, tablet, "Idempotency-Key", "p2").status());
-        assertEquals(401, call("POST", "/internal/ids", null, tablet, "X-Internal-Key", "wrong",
-                "Idempotency-Key", "p3").status());
+        Reply wrong = call("POST", "/internal/ids", null, tablet, "X-Internal-Key", "wrong",
+                "Idempotency-Key", "p3");
+        assertEquals(401, wrong.status());
+        assertEquals("UNAUTHENTICATED", wrong.code());
         assertEquals(404, call("POST", "/v1/ids", admin, tablet, "Idempotency-Key", "p4").status());
         assertEquals(0, count("SELECT count(*) FROM identity.id_issued"));
     }

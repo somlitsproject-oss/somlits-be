@@ -19,7 +19,10 @@ class InternalKeyFilter extends OncePerRequestFilter {
     // shortcut: one shared key; production should use mutual TLS between services.
     private final byte[] key;
 
-    InternalKeyFilter(@Value("${somlits.internal-key}") String key) {
+    private final Problems problems;
+
+    InternalKeyFilter(@Value("${somlits.internal-key}") String key, Problems problems) {
+        this.problems = problems;
         if (key.length() < 32) throw new IllegalStateException("somlits.internal-key needs 32 characters");
         this.key = key.getBytes(StandardCharsets.UTF_8);
     }
@@ -35,7 +38,7 @@ class InternalKeyFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         String given = request.getHeader(HEADER);
         if (given == null || !MessageDigest.isEqual(key, given.getBytes(StandardCharsets.UTF_8))) {
-            response.sendError(401);
+            problems.write(response, 401, "UNAUTHENTICATED", "Missing or wrong internal key");
             return;
         }
         chain.doFilter(request, response);
