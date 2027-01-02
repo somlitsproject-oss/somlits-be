@@ -26,8 +26,12 @@ public final class TestDatabase {
             }
             admin().execute("CREATE ROLE somlits_app LOGIN PASSWORD 'local-only'");
         }
+        // Without this the address says user=postgres, which wins over the login below, and the
+        // service under test would run as the superuser with every permission.
+        String url = postgres.getJdbcUrl("postgres", "postgres");
+        url = url.substring(0, url.indexOf('?'));
         return Map.of(
-                "SOMLITS_DB_URL", postgres.getJdbcUrl("postgres", "postgres"),
+                "SOMLITS_DB_URL", url,
                 "SOMLITS_DB_USER", "somlits_app", "SOMLITS_DB_PASSWORD", "local-only",
                 "SOMLITS_DB_OWNER", "postgres", "SOMLITS_DB_OWNER_PASSWORD", "postgres",
                 "SOMLITS_TOKEN_PUBLIC_KEY", DEV_PUBLIC_KEY, "SOMLITS_TOKEN_PRIVATE_KEY", DEV_PRIVATE_KEY,

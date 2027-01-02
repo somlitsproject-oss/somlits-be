@@ -54,7 +54,7 @@ public class UserService {
 
     public CreatedStaffResponse create(StaffRequest request) {
         permissions.requireGranter();
-        NewStaff staff = checkStaff(request);
+        NewStaff staff = checkStaff(request, false);
         return save(staff);
     }
 
@@ -82,7 +82,7 @@ public class UserService {
     }
 
     private BulkRowResult createRow(int row, StaffRequest request, boolean checkOnly, Set<String> seen) {
-        NewStaff staff = checkStaff(request);
+        NewStaff staff = checkStaff(request, false);
         // A check saves nothing, so rows are also compared with the rows before them.
         // seen.add() returns false when the value is already in the set.
         if (!seen.add("id:" + staff.getNationalId())) {
@@ -161,7 +161,7 @@ public class UserService {
     /** Returns the new assignment id. */
     public UUID grantRole(UUID accountId, RoleRequest request) {
         permissions.requireGranter();
-        NewRole role = checkRole(request);
+        NewRole role = checkRole(request, false);
         return accountService.grantRole(accountId, role.getRoleCode(), role.getScope(), role.getValidTo(),
                 role.isActing(), callerId());
     }
@@ -177,7 +177,8 @@ public class UserService {
         accountService.revokeRole(assignmentId, callerId());
     }
 
-    private NewStaff checkStaff(StaffRequest request) {
+    /** With asRequest the caller asks for the roles and does not give them. */
+    NewStaff checkStaff(StaffRequest request, boolean asRequest) {
         if (request == null) {
             throw new AuthException("BAD_VALUE", 422, "The row is empty");
         }
@@ -187,8 +188,35 @@ public class UserService {
         }
         List<NewRole> roles = new ArrayList<>();
         for (RoleRequest role : requested) {
-            roles.add(checkRole(role));
+            roles.add(checkRole(role, asRequest));
         }
+        NewStaff staff = toStaff(request, roles);
+        if (asRequest) {
+            requireGrantable(staff);
+        }
+        return staff;
+    }
+
+    /** A request that was checked when it was made, now approved. */
+    NewStaff approvedStaff(StaffRequest request) {
+        List<NewRole> roles = new ArrayList<>();
+        for (RoleRequest role : request.getRoles()) {
+            roles.add(toRole(role));
+        }
+        return toStaff(request, roles);
+    }
+
+    /** Refuses now what would be refused when the roles are given. */
+    void requireGrantable(NewStaff staff) {
+        List<String> codes = new ArrayList<>();
+        for (NewRole role : staff.getRoles()) {
+            accountService.requireGrantable(role.getRoleCode(), role.getScope(), role.getValidTo(), role.isActing());
+            codes.add(role.getRoleCode());
+        }
+        accountService.requireNoConflictAmong(codes);
+    }
+
+    private NewStaff toStaff(StaffRequest request, List<NewRole> roles) {
         StaffIssuer entra = staffIssuer.getIfAvailable();
         if (entra == null) {
             throw new AuthException("STAFF_SIGN_IN_OFF", 503, "Staff sign-in is not configured");
@@ -204,8 +232,20 @@ public class UserService {
                 roles);
     }
 
-    /** The role as asked for, once the caller is known to be allowed to give it. */
-    private NewRole checkRole(RoleRequest request) {
+    /** The role as asked for, once the caller is known to be allowed to give it or ask for it. */
+    private NewRole checkRole(RoleRequest request, boolean asRequest) {
+        NewRole role = toRole(request);
+        InputRules.requireArea(role.getScope());
+        if (asRequest) {
+            permissions.requireMayAskFor(role.getRoleCode(), role.getScope());
+        } else {
+            permissions.requireCovers(role.getScope());
+            permissions.requireNationalForAdminRole(role.getRoleCode());
+        }
+        return role;
+    }
+
+    private static NewRole toRole(RoleRequest request) {
         String code = request.getScopeCode();
         if (request.getScopeLevel() == ScopeLevel.NATIONAL) {
             code = "ALL";
@@ -214,9 +254,6 @@ public class UserService {
             throw new AuthException("BAD_VALUE", 422, "Give the area of the role");
         }
         Scope scope = new Scope(request.getScopeLevel(), code);
-        InputRules.requireArea(scope);
-        permissions.requireCovers(scope);
-        permissions.requireNationalForAdminRole(request.getRoleCode());
         boolean acting = Boolean.TRUE.equals(request.getActing());
         return new NewRole(request.getRoleCode(), scope, request.getValidTo(), acting);
     }

@@ -39,6 +39,22 @@ public class RoleRepository {
                 String.class, accountId, DbTime.toTimestamp(now));
     }
 
+    /** Holders of the role for exactly this area or a wider one. */
+    public List<UUID> findHolders(String roleCode, ScopeLevel level, String code, Instant now) {
+        // shortcut: state-wide holders are not counted for a district; add them with the first state approver.
+        String region = code;
+        if (level == ScopeLevel.DISTRICT) {
+            region = code.substring(0, 2);
+        }
+        return jdbc.queryForList("SELECT DISTINCT r.account_id FROM auth.role_assignment r "
+                + "JOIN auth.auth_account a ON a.account_id = r.account_id "
+                + "WHERE r.role_code = ? AND r.revoked_at IS NULL AND r.valid_from <= ? "
+                + "AND (r.valid_to IS NULL OR r.valid_to > ?) AND a.status = 'ACTIVE' "
+                + "AND (r.scope_level = 'NATIONAL' OR (r.scope_level = ? AND r.scope_code = ?) "
+                + "OR (r.scope_level = 'REGION' AND r.scope_code = ?)) LIMIT 100",
+                UUID.class, roleCode, DbTime.toTimestamp(now), DbTime.toTimestamp(now), level.name(), code, region);
+    }
+
     /** Returns null when there is no such assignment or it was already revoked. */
     public RoleAssignment findAssignment(UUID assignmentId) {
         List<Map<String, Object>> rows = jdbc.queryForList(

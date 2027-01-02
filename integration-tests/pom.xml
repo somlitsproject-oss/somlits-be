@@ -1,0 +1,27 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>so.molfr.somlits</groupId><artifactId>somlits-backend</artifactId><version>0.1.0-SNAPSHOT</version></parent>
+  <artifactId>integration-tests</artifactId>
+  <!-- Tests only: starts real services together and lets them call each other over HTTP. Nothing is shipped. -->
+  <dependencies>
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>common</artifactId><version>${project.version}</version><scope>test</scope></dependency>
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>common-test</artifactId><version>${project.version}</version><scope>test</scope></dependency>
+    <!-- type pom: builds these first and brings their libraries. Their jars are repackaged to run, so the
+         classes are taken from target/classes below. -->
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>auth-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>approval-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <additionalClasspathElements>
+            <additionalClasspathElement>${project.basedir}/../auth-service/target/classes</additionalClasspathElement>
+            <additionalClasspathElement>${project.basedir}/../approval-service/target/classes</additionalClasspathElement>
+          </additionalClasspathElements>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -22,12 +22,40 @@ public class UserPermissions {
     private final AccountService accountService;
     private final OrgClient org;
     private final Set<String> granterRoles;
+    /** Supervisors who may ask for an account; approval A3 decides (FR-UR-94). */
+    private final Set<String> requesterRoles;
 
     public UserPermissions(AccountService accountService, OrgClient org,
-                           @Value("${somlits.auth.granter-roles:R21}") Set<String> granterRoles) {
+                           @Value("${somlits.auth.granter-roles:R21}") Set<String> granterRoles,
+                           @Value("${somlits.auth.requester-roles:R13,R29}") Set<String> requesterRoles) {
         this.accountService = accountService;
         this.org = org;
         this.granterRoles = granterRoles;
+        this.requesterRoles = requesterRoles;
+    }
+
+    public void requireRequester() {
+        if (!holdsAnyRole(requesterRoles)) {
+            throw new AccessDeniedException("You may not ask for accounts");
+        }
+    }
+
+    /** An administrator role is never asked for; a national administrator gives it. */
+    public void requireMayAskFor(String roleCode, Scope scope) {
+        if (isAdminRole(roleCode)) {
+            throw new AuthException("ROLE_NOT_ALLOWED", 422, "Only a national administrator gives this role");
+        }
+        for (String role : requesterRoles) {
+            if (Caller.has(role, scope, org)) {
+                return;
+            }
+        }
+        throw new AuthException("OUT_OF_SCOPE", 403, "That area is outside your own");
+    }
+
+    /** Besides whoever raised it: those who may see every account request. */
+    public boolean mayReadRequest() {
+        return Caller.has("R21", Scope.NATIONAL, org) || Caller.has("R22", Scope.NATIONAL, org);
     }
 
     public void requireReader() {
@@ -78,7 +106,7 @@ public class UserPermissions {
     }
 
     public void requireNationalForAdminRole(String roleCode) {
-        if ("R21".equals(roleCode)) {
+        if (isAdminRole(roleCode)) {
             Caller.require("R21", Scope.NATIONAL, org);
         }
     }
@@ -96,6 +124,10 @@ public class UserPermissions {
             }
         }
         throw new AuthException("OUT_OF_SCOPE", 403, "That area is outside your own");
+    }
+
+    private static boolean isAdminRole(String roleCode) {
+        return "R21".equals(roleCode) || "MOLFR_ADM".equals(roleCode);
     }
 
     private static boolean holdsAnyRole(Collection<String> roleCodes) {

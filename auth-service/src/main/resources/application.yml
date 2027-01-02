@@ -20,12 +20,14 @@ somlits:
     id: ${SOMLITS_ID_URL:http://localhost:8081}
     settings: ${SOMLITS_SETTINGS_URL:http://localhost:8083}
     audit: ${SOMLITS_AUDIT_URL:http://localhost:8084}
+    approval: ${SOMLITS_APPROVAL_URL:http://localhost:8085}
   auth:
     token-public-key: ${SOMLITS_TOKEN_PUBLIC_KEY}     # base64 RSA pair; only auth holds the private key
     token-private-key: ${SOMLITS_TOKEN_PRIVATE_KEY}
     pin-pepper: ${SOMLITS_PIN_PEPPER}
     first-admin-object-id: ${SOMLITS_FIRST_ADMIN_OBJECT_ID:}  # becomes national R21 if there is none
     # forbidden-role-pairs: "R13:R22"
+    # requester-roles: R13,R29               # who may ask for a staff account (approval A3)
     # entra:
     #   issuer: https://login.microsoftonline.com/<tenant>/v2.0
     #   jwk-set-uri: https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys

@@ -25,6 +25,8 @@
     <module>auth-service</module>
     <module>settings-service</module>
     <module>audit-service</module>
+    <module>approval-service</module>
+    <module>integration-tests</module>
   </modules>
 
   <dependencyManagement>

@@ -33,6 +33,7 @@ import so.molfr.somlits.security.Access;
 import so.molfr.somlits.security.AccessClient;
 import so.molfr.somlits.security.Grant;
 import so.molfr.somlits.security.Scope;
+import so.molfr.somlits.security.ScopeLevel;
 
 /**
  * Accounts and roles, and the answer to "what may this user do, and where?".
@@ -50,7 +51,8 @@ public class AccountService implements AccessClient {
     private static final Set<String> ROLES = Set.of(
             "R01", "R01A", "R02", "R02A", "R03", "R03A", "R04", "R05", "R05A", "R06", "R07", "R08", "R08A", "R09",
             "R10", "R10A", "R11", "R11A", "R12", "R13", "R14", "R15", "R16", "R17", "R18", "R19", "R20", "R21",
-            "R22", "R23", "R24", "R25", "R25A", "R26", "R27", "R27A", "R28", "R28A", "R29", "R31", "R32", "DPO");
+            "R22", "R23", "R24", "R25", "R25A", "R26", "R27", "R27A", "R28", "R28A", "R29", "R31", "R32", "DPO",
+            "MOLFR_ADM");   // MoLFR Administration, the last approval level (decision D11)
 
     /** What we remember about one signed-in user for 60 seconds. */
     private static class CachedAccess {
@@ -144,16 +146,7 @@ public class AccountService implements AccessClient {
     @Transactional
     public UUID grantRole(UUID accountId, String roleCode, Scope scope, Instant validTo, boolean acting,
                           UUID grantedBy) {
-        if (acting && validTo == null) {
-            throw new AuthException("BAD_VALUE", 422, "An acting role needs an end date");
-        }
-        if (roleCode == null || !ROLES.contains(roleCode)) {
-            throw new AuthException("BAD_VALUE", 422, "Unknown role code");
-        }
-        InputRules.requireArea(scope);
-        if (validTo != null && !validTo.isAfter(clock.instant())) {
-            throw new AuthException("BAD_VALUE", 422, "The end date is already past");
-        }
+        requireGrantable(roleCode, scope, validTo, acting);
         if (accountId.equals(grantedBy)) {
             throw new AuthException("SELF_GRANT", 422, "Nobody gives a role to themselves");
         }
@@ -170,6 +163,35 @@ public class AccountService implements AccessClient {
                 .change(null, "{\"role\":\"" + roleCode + "\",\"level\":\"" + scope.level() + "\"}").build());
         clearCacheAfterCommit();
         return id;
+    }
+
+    /** Accounts that hold the role for this area, for other services. At most 100. */
+    public List<UUID> holdersOf(String roleCode, ScopeLevel level, String code) {
+        return roleRepository.findHolders(roleCode, level, code, clock.instant());
+    }
+
+    /** The rules about the role itself, whoever is to get it. */
+    void requireGrantable(String roleCode, Scope scope, Instant validTo, boolean acting) {
+        if (acting && validTo == null) {
+            throw new AuthException("BAD_VALUE", 422, "An acting role needs an end date");
+        }
+        if (roleCode == null || !ROLES.contains(roleCode)) {
+            throw new AuthException("BAD_VALUE", 422, "Unknown role code");
+        }
+        InputRules.requireArea(scope);
+        if (validTo != null && !validTo.isAfter(clock.instant())) {
+            throw new AuthException("BAD_VALUE", 422, "The end date is already past");
+        }
+    }
+
+    /** Forbidden pairs inside one list of roles, before any account exists. */
+    void requireNoConflictAmong(List<String> roleCodes) {
+        for (String pair : forbiddenPairs) {
+            String[] both = pair.split(":");
+            if (both.length == 2 && roleCodes.contains(both[0].trim()) && roleCodes.contains(both[1].trim())) {
+                throw new AuthException("ROLE_CONFLICT", 422, "One person may not hold " + pair);
+            }
+        }
     }
 
     private void requireNoRoleConflict(UUID accountId, String newRole) {
