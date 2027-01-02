@@ -5,9 +5,9 @@ import java.util.UUID;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
-import so.molfr.somlits.auth.api.AccountClient;
-import so.molfr.somlits.auth.api.AccountKind;
-import so.molfr.somlits.auth.app.SmsSender;
+import so.molfr.somlits.auth.service.AccountService;
+import so.molfr.somlits.auth.model.AccountKind;
+import so.molfr.somlits.auth.client.SmsSender;
 import so.molfr.somlits.security.Scope;
 import so.molfr.somlits.test.DevStaff;
 import so.molfr.somlits.test.DevUsers;
@@ -32,7 +32,7 @@ public class AuthDevServer {
         }
 
         @Bean
-        ApplicationRunner people(AccountClient accounts) {
+        ApplicationRunner people(AccountService accounts) {
             return args -> {
                 var db = TestDatabase.admin();
                 for (var user : DevUsers.ALL) {

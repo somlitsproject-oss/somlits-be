@@ -17,10 +17,10 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
-import so.molfr.somlits.auth.api.AccountClient;
-import so.molfr.somlits.auth.app.Cleanup;
-import so.molfr.somlits.auth.app.SmsSender;
-import so.molfr.somlits.auth.app.StaffNumbers;
+import so.molfr.somlits.auth.service.AccountService;
+import so.molfr.somlits.auth.service.CleanupService;
+import so.molfr.somlits.auth.client.SmsSender;
+import so.molfr.somlits.auth.client.StaffNumbers;
 import so.molfr.somlits.common.Req;
 import so.molfr.somlits.security.Scope;
 import so.molfr.somlits.test.DevStaff;
@@ -53,10 +53,10 @@ class AccountLifecycleTest extends ServiceTest {
         @Bean @Primary Numbers testNumbers() { return new Numbers(); }
     }
 
-    @Autowired AccountClient accounts;
+    @Autowired AccountService accounts;
     @Autowired Codes codes;
     @Autowired Numbers numbers;
-    @Autowired Cleanup cleanup;
+    @Autowired CleanupService cleanup;
 
     @Override
     protected String tables() {

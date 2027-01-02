@@ -23,7 +23,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 import so.molfr.somlits.audit.AuditClient;
 import so.molfr.somlits.audit.AuditEvent;
-import so.molfr.somlits.audit.svc.app.ChainService;
+import so.molfr.somlits.audit.svc.repository.ChainRepository;
+import so.molfr.somlits.audit.svc.service.ChainService;
 import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.common.Req;
 import so.molfr.somlits.security.Scope;
@@ -166,19 +167,19 @@ class AuditTest extends ServiceTest {
         assertEquals(100, count("SELECT count(*) FROM audit.audit_chain"));
         assertEquals(100, count("SELECT max(chain_no) FROM audit.audit_chain"));
         assertEquals(0, count("SELECT count(*) FROM audit.audit_pending"));
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
 
         chain.anchor();
         UUID last = admin.queryForObject("SELECT entry_id FROM audit.audit_chain WHERE chain_no = 100", UUID.class);
         tamper("DELETE FROM audit.audit_chain WHERE chain_no = 100",
                 "DELETE FROM audit.audit_entry WHERE entry_id = '" + last + "'");
-        assertEquals(100L, chain.verify().brokenAt()); // only the anchor can see a missing end
+        assertEquals(100L, chain.verify().getBrokenAt()); // only the anchor can see a missing end
 
         tamper("UPDATE audit.audit_entry SET old_value = 'edited' WHERE entry_id = "
                 + "(SELECT entry_id FROM audit.audit_chain WHERE chain_no = 40)");
         var result = chain.verify();
-        assertFalse(result.ok());
-        assertEquals(40L, result.brokenAt());
+        assertFalse(result.isOk());
+        assertEquals(40L, result.getBrokenAt());
     }
 
     private void tamper(String... sql) {
@@ -230,18 +231,18 @@ class AuditTest extends ServiceTest {
         clear();
         audit.record(event("one"));
         chain.seal();
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
     }
 
     @Test @Req({"NFR-13", "US-AUD-01"})
     void anEntryPutInDirectlyIsFound() {
         sealedTrail();
         audit.record(event("still-waiting"));
-        assertTrue(chain.verify().ok()); // waiting to be sealed is normal
+        assertTrue(chain.verify().isOk()); // waiting to be sealed is normal
         app.execute(FORGE);
         var result = chain.verify();
-        assertFalse(result.ok());
-        assertTrue(result.problem().contains("outside the chain"), result.problem());
+        assertFalse(result.isOk());
+        assertTrue(result.getProblem().contains("outside the chain"), result.getProblem());
     }
 
     @Test @Req({"NFR-13", "US-AUD-01"})
@@ -249,18 +250,18 @@ class AuditTest extends ServiceTest {
         sealedTrail();
         audit.record(event("dropped"));
         app.execute("DELETE FROM audit.audit_pending");
-        assertFalse(chain.verify().ok());
+        assertFalse(chain.verify().isOk());
     }
 
     @Test @Req("NFR-13")
     void aMissingAnchorFileIsReported() throws Exception {
         sealedTrail();
         chain.anchor();
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
         java.nio.file.Files.delete(java.nio.file.Path.of("target/audit-anchor.log"));
         var result = chain.verify();
-        assertFalse(result.ok());
-        assertTrue(result.problem().contains("anchor file"), result.problem());
+        assertFalse(result.isOk());
+        assertTrue(result.getProblem().contains("anchor file"), result.getProblem());
     }
 
     @Test @Req("NFR-13")
@@ -323,7 +324,7 @@ class AuditTest extends ServiceTest {
                   FROM generate_series(1, 12000) RETURNING event_no, entry_id, occurred_at)
                 INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e""");
         assertEquals(12000, chain.seal());
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
     }
 
     @Test @Req("NFR-16")
@@ -357,15 +358,15 @@ class AuditTest extends ServiceTest {
         addAndSeal("two");
         edit(1);
         var nightly = chain.verifyRecent();
-        assertTrue(nightly.ok(), nightly.problem());
-        assertEquals(2, nightly.checkedThrough());
-        assertFalse(chain.verify().ok());
-        assertFalse(chain.verifyRecent().ok()); // once something failed, every check is a full one again
+        assertTrue(nightly.isOk(), nightly.getProblem());
+        assertEquals(2, nightly.getCheckedThrough());
+        assertFalse(chain.verify().isOk());
+        assertFalse(chain.verifyRecent().isOk()); // once something failed, every check is a full one again
 
         sealedTrail();
         addAndSeal("two");
         edit(2);
-        assertFalse(chain.verifyRecent().ok());
+        assertFalse(chain.verifyRecent().isOk());
     }
 
     @Test @Req("NFR-16")
@@ -378,7 +379,7 @@ class AuditTest extends ServiceTest {
                     'load', 'SYSTEM', 'x' FROM generate_series(1, 20000) RETURNING event_no, entry_id, occurred_at)
                 INSERT INTO audit.audit_pending SELECT event_no, entry_id, occurred_at FROM e ORDER BY event_no LIMIT 5000""");
         admin.execute("ANALYZE audit.audit_entry; ANALYZE audit.audit_pending");
-        List<String> plan = admin.queryForList("EXPLAIN (ANALYZE) " + ChainService.WAITING, String.class);
+        List<String> plan = admin.queryForList("EXPLAIN (ANALYZE) " + ChainRepository.WAITING, String.class);
         for (String line : plan) {
             assertFalse(readsWholePartition(line), String.join("\n", plan));
         }
@@ -396,7 +397,7 @@ class AuditTest extends ServiceTest {
                 + "WHERE event_no > 0");
         assertEquals(1, chain.seal());
         assertEquals(0, count("SELECT count(*) FROM audit.audit_pending"));
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
     }
 
     @Test @Req("NFR-13")
@@ -408,8 +409,8 @@ class AuditTest extends ServiceTest {
         addAndSeal("two");
         chain.anchor(); // the next hourly run writes a new file
         var result = chain.verify();
-        assertFalse(result.ok());
-        assertTrue(result.problem().contains("anchor file"), result.problem());
+        assertFalse(result.isOk());
+        assertTrue(result.getProblem().contains("anchor file"), result.getProblem());
 
         clear();
         tamper("DELETE FROM audit.audit_anchor");
@@ -418,10 +419,10 @@ class AuditTest extends ServiceTest {
         chain.anchor();
         addAndSeal("two");
         chain.anchor();
-        assertTrue(chain.verify().ok());
+        assertTrue(chain.verify().isOk());
         var lines = java.nio.file.Files.readAllLines(file);
         java.nio.file.Files.write(file, lines.subList(1, 2));
-        assertFalse(chain.verify().ok());
+        assertFalse(chain.verify().isOk());
     }
 
     @Test @Req("FR-UR-105")
@@ -463,12 +464,12 @@ class AuditTest extends ServiceTest {
         chain.verify();
         app.execute("INSERT INTO audit.audit_check (checked_at, ok, checked_through) "
                 + "VALUES (now() + interval '100 days', true, 999999)");
-        assertFalse(chain.lastCheck().ok());
+        assertFalse(chain.lastCheck().isOk());
         // the old real "ok" result, written again
         app.execute("INSERT INTO audit.audit_check (checked_at, ok, checked_through, broken_at, problem, mac) "
                 + "SELECT checked_at, ok, checked_through, broken_at, problem, mac FROM audit.audit_check "
                 + "WHERE ok AND mac IS NOT NULL");
-        assertFalse(chain.lastCheck().ok());
+        assertFalse(chain.lastCheck().isOk());
         assertTrue(warningContains("last chain check failed"));
     }
 
@@ -562,7 +563,7 @@ class AuditTest extends ServiceTest {
     @Test @Req("NFR-16")
     void theWaitingWarningDoesNotReadAWholeMonth() {
         load(20000, 5000);
-        String plan = plan(ChainService.LATE);
+        String plan = plan(ChainRepository.LATE);
         for (String line : plan.split("\n")) {
             assertFalse(readsWholePartition(line), plan);
         }

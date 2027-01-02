@@ -22,15 +22,15 @@ import so.molfr.somlits.test.FakeAccess;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.support.TransactionTemplate;
 import so.molfr.somlits.common.Req;
-import so.molfr.somlits.id.api.IdClient;
-import so.molfr.somlits.id.domain.IdKind;
-import so.molfr.somlits.id.domain.IdScope;
+import so.molfr.somlits.id.service.IdService;
+import so.molfr.somlits.id.model.IdKind;
+import so.molfr.somlits.id.model.IdScope;
 
 @Import(FakeAccess.Config.class)
 @ExtendWith(OutputCaptureExtension.class)
 class IdTest extends ServiceTest {
     @Autowired
-    IdClient ids;
+    IdService ids;
     @Autowired
     TransactionTemplate tx;
     @Autowired
@@ -128,10 +128,10 @@ class IdTest extends ServiceTest {
     @Test
     @Req("FR-UR-18")
     void parallelCallsNeverShareANumber() throws Exception {
-        var values = parallel(100, i -> () -> ids.issue(IdKind.OWNER, IdScope.region("07"), "p" + i, "test"));
+        var values = parallel(100, i -> () -> ids.issue(IdKind.OWNER, IdScope.region("07"), "p" + i, "test").getValue());
         assertEquals(100, new HashSet<>(values).size());
         assertEquals(100, count("SELECT max(seq) FROM identity.id_issued"));
-        var same = parallel(20, i -> () -> ids.issue(IdKind.OWNER, IdScope.region("22"), "one-key", "test"));
+        var same = parallel(20, i -> () -> ids.issue(IdKind.OWNER, IdScope.region("22"), "one-key", "test").getValue());
         assertEquals(1, new HashSet<>(same).size());
         assertEquals(1, count("SELECT count(*) FROM identity.id_issued WHERE request_key = 'one-key'"));
     }
@@ -140,7 +140,7 @@ class IdTest extends ServiceTest {
     @Req("FR-UR-18")
     void yearIsMogadishuTimeAndRollbackLeavesNothing() {
         clock.fix(Instant.parse("2026-12-31T22:00:00Z"));
-        assertEquals("MP-07-2027-000001", ids.issue(IdKind.PERMIT, IdScope.region("07"), "y", "test"));
+        assertEquals("MP-07-2027-000001", ids.issue(IdKind.PERMIT, IdScope.region("07"), "y", "test").getValue());
         assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> {
             ids.issue(IdKind.TABLET, IdScope.none(), "rolled-back", "test");
             throw new IllegalStateException("caller failed");

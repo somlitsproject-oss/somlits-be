@@ -24,9 +24,9 @@ import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.test.context.TestPropertySource;
-import so.molfr.somlits.auth.api.AccountClient;
-import so.molfr.somlits.auth.app.FirstAdmin;
-import so.molfr.somlits.auth.app.StaffNumbers;
+import so.molfr.somlits.auth.service.AccountService;
+import so.molfr.somlits.auth.service.FirstAdminService;
+import so.molfr.somlits.auth.client.StaffNumbers;
 import so.molfr.somlits.common.ApiException;
 import so.molfr.somlits.common.Req;
 import so.molfr.somlits.security.Scope;
@@ -54,9 +54,9 @@ class AccountsTest extends ServiceTest {
         @Bean @Primary FakeNumbers numbers() { return new FakeNumbers(); }
     }
 
-    @Autowired AccountClient accounts;
+    @Autowired AccountService accounts;
     @Autowired FakeNumbers numbers;
-    @Autowired FirstAdmin firstAdmin;
+    @Autowired FirstAdminService firstAdmin;
 
     @Override
     protected String tables() {
@@ -132,7 +132,7 @@ class AccountsTest extends ServiceTest {
         var role = role("R03", "DISTRICT", "0703");
         assertEquals(201, create(chief, person("01", role)).status());
         accounts.createPinAccount(UUID.randomUUID(), "+252610000009",
-                so.molfr.somlits.auth.api.AccountKind.OWNER);
+                so.molfr.somlits.auth.model.AccountKind.OWNER);
         long before = accountsStored();
         var sameId = person("02", role);
         sameId.put("nationalId", "NID-01");

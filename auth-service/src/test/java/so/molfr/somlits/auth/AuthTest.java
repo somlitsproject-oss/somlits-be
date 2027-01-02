@@ -17,7 +17,7 @@ import org.springframework.security.oauth2.jwt.JwsHeader;
 import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
-import so.molfr.somlits.auth.infra.Tokens;
+import so.molfr.somlits.auth.security.Tokens;
 import org.junit.jupiter.api.Test;
 import so.molfr.somlits.security.RegionStates;
 import so.molfr.somlits.test.ServiceTest;
@@ -26,10 +26,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
-import so.molfr.somlits.auth.api.AccountClient;
-import so.molfr.somlits.auth.app.SmsSender;
+import so.molfr.somlits.auth.service.AccountService;
+import so.molfr.somlits.auth.client.SmsSender;
 import so.molfr.somlits.test.DevStaff;
-import so.molfr.somlits.auth.api.AccountKind;
+import so.molfr.somlits.auth.model.AccountKind;
 import so.molfr.somlits.common.Req;
 import so.molfr.somlits.security.Scope;
 
@@ -56,9 +56,9 @@ class AuthTest extends ServiceTest {
     }
 
     @Autowired CapturingSms sms;
-    @Autowired AccountClient accounts;
+    @Autowired AccountService accounts;
     @Autowired Tokens tokens;
-    @Autowired so.molfr.somlits.auth.app.Cleanup cleanup;
+    @Autowired so.molfr.somlits.auth.service.CleanupService cleanup;
 
     @Override
     protected String tables() {

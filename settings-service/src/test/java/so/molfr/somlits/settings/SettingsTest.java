@@ -14,12 +14,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import so.molfr.somlits.test.ServiceTest;
 import so.molfr.somlits.security.Scope;
 import org.junit.jupiter.api.BeforeEach;
-import so.molfr.somlits.settings.app.OrgService;
+import so.molfr.somlits.settings.model.OrgUnit;
+import so.molfr.somlits.settings.service.OrgService;
 import org.springframework.context.annotation.Import;
 import so.molfr.somlits.test.FakeAccess;
 import org.springframework.beans.factory.annotation.Autowired;
 import so.molfr.somlits.common.Req;
-import so.molfr.somlits.settings.api.CodeListClient;
+import so.molfr.somlits.settings.model.CodeItem;
+import so.molfr.somlits.settings.service.CodeListService;
 import so.molfr.somlits.settings.api.Key;
 import so.molfr.somlits.settings.api.SettingsClient;
 
@@ -28,7 +30,7 @@ class SettingsTest extends ServiceTest {
     private static final String SELF = "registration.self-service.enabled";
 
     @Autowired SettingsClient settings;
-    @Autowired CodeListClient codeLists;
+    @Autowired CodeListService codeLists;
     @Autowired OrgService org;
     @Autowired FakeAccess users;
 
@@ -53,12 +55,12 @@ class SettingsTest extends ServiceTest {
     void government() {
         admin.update("DELETE FROM platform.code_item WHERE list_name <> 'species' OR code = 'DONKEY'");
         org.addUnits(List.of(
-                new OrgService.OrgUnit("S1", "STATE", "Test State", null, true),
-                new OrgService.OrgUnit("07", "REGION", "Region 07", "S1", true),
-                new OrgService.OrgUnit("22", "REGION", "Region 22", "S1", true),
-                new OrgService.OrgUnit("0703", "DISTRICT", "District 0703", "07", true),
-                new OrgService.OrgUnit("2201", "DISTRICT", "District 2201", "22", true),
-                new OrgService.OrgUnit("2202", "DISTRICT", "District 2202", "22", true)));
+                new OrgUnit("S1", "STATE", "Test State", null, true),
+                new OrgUnit("07", "REGION", "Region 07", "S1", true),
+                new OrgUnit("22", "REGION", "Region 22", "S1", true),
+                new OrgUnit("0703", "DISTRICT", "District 0703", "07", true),
+                new OrgUnit("2201", "DISTRICT", "District 2201", "22", true),
+                new OrgUnit("2202", "DISTRICT", "District 2202", "22", true)));
     }
 
     @Test @Req("NFR-31")
@@ -146,7 +148,7 @@ class SettingsTest extends ServiceTest {
         String t = admin().token();
         var species = codeLists.activeItems("species");
         long revision = 0;
-        for (CodeListClient.CodeItem item : species) revision = Math.max(revision, item.revision());
+        for (CodeItem item : species) revision = Math.max(revision, item.getRevision());
         var donkey = Map.of("labelSo", "Dameer", "labelEn", "Donkey", "active", false, "reason", "test");
         assertEquals(200, call("PUT", "/v1/code-lists/species/items/DONKEY", t, donkey).status());
         assertFalse(codeLists.isActive("species", "DONKEY"));
