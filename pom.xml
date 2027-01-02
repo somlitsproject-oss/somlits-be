@@ -26,6 +26,7 @@
     <module>settings-service</module>
     <module>audit-service</module>
     <module>approval-service</module>
+    <module>sync-service</module>
     <module>integration-tests</module>
   </modules>
 

@@ -1,6 +1,7 @@
 package so.molfr.somlits.test;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -32,6 +33,19 @@ public class FakeAccess implements AccessClient {
         UUID id = UUID.randomUUID();
         users.put(subject, new Access(id, true, role == null ? List.of() : List.of(new Grant(role, scope))));
         return new ServiceTest.Staff(id, DevStaff.token(subject, now, true));
+    }
+
+    /** Gives a person another role, or none, as the auth service would. */
+    public void change(UUID accountId, String role, Scope scope) {
+        for (Map.Entry<String, Access> user : users.entrySet()) {
+            if (accountId.equals(user.getValue().accountId())) {
+                List<Grant> grants = new ArrayList<>();
+                if (role != null) {
+                    grants.add(new Grant(role, scope));
+                }
+                user.setValue(new Access(accountId, true, grants));
+            }
+        }
     }
 
     @Override

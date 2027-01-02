@@ -213,7 +213,7 @@ class AccountApprovalTest {
     }
 
     /** Auth needs an SMS sender and there is none yet. Its class is only known at run time. */
-    private static void noSms(ConfigurableApplicationContext context, String mainClass) {
+    static void noSms(ConfigurableApplicationContext context, String mainClass) {
         if (!mainClass.endsWith("AuthApplication")) {
             return;
         }

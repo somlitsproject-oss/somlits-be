@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="6 Sync service" type="Application" factoryName="Application">
+    <option name="MAIN_CLASS_NAME" value="so.molfr.somlits.sync.SyncDevServer" />
+    <module name="sync-service" />
+    <method v="2"><option name="Make" enabled="true" /></method>
+  </configuration>
+</component>

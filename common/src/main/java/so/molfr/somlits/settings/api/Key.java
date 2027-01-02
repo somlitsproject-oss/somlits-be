@@ -16,4 +16,16 @@ public record Key<T>(String name, Class<T> type, String fallback) {
             new Key<>("auth.pin.locks-before-reset", Integer.class, "3");
     public static final Key<Duration> SESSION_MAX = new Key<>("auth.session.max-age", Duration.class, "P90D");
     public static final Key<Boolean> SELF_REGISTRATION = new Key<>("registration.self-service.enabled", Boolean.class, "true");
+    public static final Key<Integer> SYNC_WARN_HOURS =
+            new Key<>("sync.warn-hours", Integer.class, "24");
+    public static final Key<Integer> SYNC_REMIND_DAYS =
+            new Key<>("sync.remind-days", Integer.class, "7");
+    public static final Key<Integer> SYNC_BLOCK_DAYS =
+            new Key<>("sync.block-days", Integer.class, "14");
+    public static final Key<Integer> SYNC_MIN_APP_VERSION =
+            new Key<>("sync.min-app-version", Integer.class, "0");
+    public static final Key<Integer> SYNC_MEDICINE_LIST_DAYS =
+            new Key<>("sync.list-age.medicine-days", Integer.class, "7");
+    public static final Key<Integer> SYNC_OTHER_LIST_DAYS =
+            new Key<>("sync.list-age.other-days", Integer.class, "30");
 }

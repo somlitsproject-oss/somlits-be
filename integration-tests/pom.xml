@@ -10,6 +10,8 @@
          classes are taken from target/classes below. -->
     <dependency><groupId>so.molfr.somlits</groupId><artifactId>auth-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
     <dependency><groupId>so.molfr.somlits</groupId><artifactId>approval-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>id-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
+    <dependency><groupId>so.molfr.somlits</groupId><artifactId>sync-service</artifactId><version>${project.version}</version><type>pom</type><scope>test</scope></dependency>
   </dependencies>
   <build>
     <plugins>
@@ -19,6 +21,8 @@
           <additionalClasspathElements>
             <additionalClasspathElement>${project.basedir}/../auth-service/target/classes</additionalClasspathElement>
             <additionalClasspathElement>${project.basedir}/../approval-service/target/classes</additionalClasspathElement>
+            <additionalClasspathElement>${project.basedir}/../id-service/target/classes</additionalClasspathElement>
+            <additionalClasspathElement>${project.basedir}/../sync-service/target/classes</additionalClasspathElement>
           </additionalClasspathElements>
         </configuration>
       </plugin>
