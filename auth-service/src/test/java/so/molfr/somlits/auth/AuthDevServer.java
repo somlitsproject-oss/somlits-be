@@ -1,5 +1,6 @@
 package so.molfr.somlits.auth;
 
+import java.time.Clock;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.boot.ApplicationRunner;
@@ -32,7 +33,7 @@ public class AuthDevServer {
         }
 
         @Bean
-        ApplicationRunner people(AccountService accounts) {
+        ApplicationRunner people(AccountService accounts, Clock clock) {
             return args -> {
                 var db = TestDatabase.admin();
                 for (var user : DevUsers.ALL) {
@@ -41,6 +42,11 @@ public class AuthDevServer {
                             user.id(), DevStaff.ISSUER, user.subject());
                     if (user.role() != null) accounts.grantRole(user.id(), user.role(), Scope.NATIONAL, null, null);
                 }
+                // Only a supervisor may ask for a staff account (approval A3), so hand testing needs one.
+                UUID supervisor = accounts.linkStaffAccount(null, DevStaff.ISSUER, "dev-supervisor");
+                accounts.grantRole(supervisor, "R13", Scope.district("0703"), null, null);
+                System.out.println("SUPERVISOR token (R13, district 0703):\n"
+                        + DevStaff.token("dev-supervisor", clock.instant(), true));
                 accounts.createPinAccount(UUID.randomUUID(), "+252610000001", AccountKind.OWNER);
                 System.out.println("Owner phone for PIN tests: +252610000001");
                 System.out.println("Clerk account id (no role yet): " + DevUsers.CLERK.id());

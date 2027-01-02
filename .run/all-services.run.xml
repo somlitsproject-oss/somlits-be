@@ -4,6 +4,7 @@
     <toRun name="2 Auth service" type="Application" />
     <toRun name="3 Settings service" type="Application" />
     <toRun name="4 Audit service" type="Application" />
+    <toRun name="5 Approval service" type="Application" />
     <method v="2" />
   </configuration>
 </component>
